@@ -1,0 +1,25 @@
+modules:
+  jira:issuePanel:
+    - key: afluente-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: Afluente
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+permissions:
+  scopes:
+    - read:jira-work
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  # KEEP the id that `forge create` generated for you. Replace this line with it.
+  id: ari:cloud:ecosystem::app/16305c76-aa7b-4c10-8562-54732aea9d07
