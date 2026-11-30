@@ -7,6 +7,11 @@ import {
   buildVendorJql,
   summarizePattern,
 } from "../src/core/pattern.js";
+import {
+  CLASSIFICATION_CATEGORIES,
+  listRules,
+  matchRules,
+} from "../src/core/rule-registry.js";
 
 const CONFIG = {
   WINDOW_DAYS: 30,
@@ -240,6 +245,47 @@ test("rows are capped", () => {
   assert.equal(r.rows.length, 25);
   assert.equal(r.rowsTruncated, true);
   assert.equal(r.distinctCustomers, 40);
+});
+
+// ---- independent fulfillment case registry ----
+test("Case 1 matches only the defective category", () => {
+  assert.deepEqual(matchRules("defective"), [
+    { id: "defective", caseNumber: 1, label: "Defective item" },
+  ]);
+});
+test("Case 2 matches only the wrong item category", () => {
+  assert.deepEqual(matchRules("wrong_item"), [
+    { id: "wrong_item", caseNumber: 2, label: "Wrong item received" },
+  ]);
+});
+test("Case 4 matches only the late category", () => {
+  assert.deepEqual(matchRules("late"), [
+    { id: "late", caseNumber: 4, label: "Late delivery" },
+  ]);
+});
+test("customer error and other do not activate any of the implemented cases", () => {
+  assert.deepEqual(matchRules("customer_error"), []);
+  assert.deepEqual(matchRules("other"), []);
+});
+test("unknown and malformed categories do not activate a case", () => {
+  assert.deepEqual(matchRules("defective "), []);
+  assert.deepEqual(matchRules(null), []);
+  assert.deepEqual(matchRules({ category: "defective" }), []);
+});
+test("the classifier category contract is explicit", () => {
+  assert.deepEqual(CLASSIFICATION_CATEGORIES, [
+    "defective",
+    "wrong_item",
+    "late",
+    "customer_error",
+    "other",
+  ]);
+});
+test("rule registry exposes only independently implemented cases", () => {
+  assert.deepEqual(
+    listRules().map(({ caseNumber }) => caseNumber),
+    [1, 2, 4],
+  );
 });
 
 console.log(`\n${passed} tests passed`);
