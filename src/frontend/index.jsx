@@ -3,17 +3,23 @@ import ForgeReconciler, {
   Text,
   Stack,
   Inline,
+  Box,
   Lozenge,
   SectionMessage,
   Heading,
   Button,
   Link,
   Spinner,
+  xcss,
 } from "@forge/react";
 import { invoke, view } from "@forge/bridge";
-
-// Small helper: "1 customer" / "3 customers".
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+import {
+  plural,
+  buildVerdict,
+  buildBars,
+  buildNotes,
+  buildOrderCheck,
+} from "../core/verdict";
 
 // Formats an ISO date for display, tolerating missing or invalid values.
 function formatDate(iso) {
@@ -86,113 +92,301 @@ function UnavailableMessage({ result }) {
   );
 }
 
-// The badge text and colour for each pattern level.
-const LEVEL_BADGE = {
-  pattern: { label: "Pattern", appearance: "removed" },
-  below_threshold: { label: "Below threshold", appearance: "default" },
-  isolated: { label: "Isolated report", appearance: "default" },
-  none: { label: "No countable reports", appearance: "default" },
+// ---------------------------------------------------------------------------
+// Styles. Only Atlassian design tokens (via XCSS), so the panel matches Jira
+// in light and dark mode.
+// ---------------------------------------------------------------------------
+const bannerBase = {
+  borderWidth: "border.width",
+  borderStyle: "solid",
+  borderRadius: "radius.small",
+  padding: "space.200",
+};
+const BANNER = {
+  danger: xcss({
+    ...bannerBase,
+    backgroundColor: "color.background.danger",
+    borderColor: "color.border.danger",
+  }),
+  warning: xcss({
+    ...bannerBase,
+    backgroundColor: "color.background.warning",
+    borderColor: "color.border.warning",
+  }),
+  neutral: xcss({
+    ...bannerBase,
+    backgroundColor: "color.background.neutral",
+    borderColor: "color.border",
+  }),
 };
 
-function headline(result) {
-  const { vendor, distinctCustomers, windowDays, minDistinctCustomers } =
-    result;
-  const who = plural(distinctCustomers, "customer");
+const tileStyle = xcss({
+  backgroundColor: "elevation.surface",
+  borderColor: "color.border",
+  borderWidth: "border.width",
+  borderStyle: "solid",
+  borderRadius: "radius.small",
+  padding: "space.150",
+  flexGrow: 1,
+});
 
-  switch (result.level) {
-    case "pattern":
-      return `${who} reported issues with ${vendor} in the last ${windowDays} days.`;
-    case "below_threshold":
-      return `${who} reported issues with ${vendor} in the last ${windowDays} days. A pattern needs ${minDistinctCustomers}.`;
-    case "isolated":
-      return `Only ${who} has reported an issue with ${vendor} in the last ${windowDays} days.`;
-    default:
-      return `No countable reports for ${vendor} in the last ${windowDays} days.`;
-  }
+const labelColumn = xcss({ width: "150px" });
+const barColumn = xcss({ flexGrow: 1 });
+const countColumn = xcss({ width: "90px", textAlign: "right" });
+const trackStyle = xcss({
+  backgroundColor: "color.background.neutral",
+  borderRadius: "radius.small",
+  height: "8px",
+  width: "100%",
+});
+
+// Bar fills come in 10% steps, defined once up front.
+const FILL = { danger: {}, neutral: {} };
+for (let step = 0; step <= 100; step += 10) {
+  FILL.danger[step] = xcss({
+    backgroundColor: "color.background.danger.bold",
+    borderRadius: "radius.small",
+    height: "8px",
+    width: `${step}%`,
+  });
+  FILL.neutral[step] = xcss({
+    backgroundColor: "color.background.neutral.bold",
+    borderRadius: "radius.small",
+    height: "8px",
+    width: `${step}%`,
+  });
+}
+
+const rowBase = {
+  paddingBlock: "space.100",
+  borderBottomColor: "color.border",
+  borderBottomWidth: "border.width",
+  borderBottomStyle: "solid",
+};
+const rowStyle = xcss(rowBase);
+const rowCurrentStyle = xcss({
+  ...rowBase,
+  backgroundColor: "color.background.selected",
+  paddingInline: "space.100",
+  borderRadius: "radius.small",
+});
+
+function Tile({ value, label, hint }) {
+  return (
+    <Box xcss={tileStyle}>
+      <Stack space="space.025">
+        <Text weight="bold" size="large">
+          {value}
+        </Text>
+        <Text weight="bold" size="small">
+          {label}
+        </Text>
+        {hint && (
+          <Text size="small" color="color.text.subtle">
+            {hint}
+          </Text>
+        )}
+      </Stack>
+    </Box>
+  );
+}
+
+// "Ordered / Shipped" side by side, with the outcome of the comparison.
+function OrderCheck({ check }) {
+  return (
+    <Box xcss={tileStyle}>
+      <Stack space="space.100">
+        <Inline alignBlock="center" spread="space-between">
+          <Text weight="bold">Order check</Text>
+          <Lozenge
+            appearance={check.lozenge}
+            isBold={check.lozenge === "removed"}
+          >
+            {check.label}
+          </Lozenge>
+        </Inline>
+        <Inline space="space.100">
+          <Box xcss={barColumn}>
+            <Stack space="space.025">
+              <Text size="small" color="color.text.subtle">
+                Ordered
+              </Text>
+              <Text weight="bold">{check.ordered}</Text>
+              {check.productName && (
+                <Text size="small">{check.productName}</Text>
+              )}
+            </Stack>
+          </Box>
+          <Box xcss={barColumn}>
+            <Stack space="space.025">
+              <Text size="small" color="color.text.subtle">
+                Shipped
+              </Text>
+              <Text weight="bold">{check.shipped}</Text>
+            </Stack>
+          </Box>
+        </Inline>
+        <Text size="small" color="color.text.subtle">
+          {check.hint}
+        </Text>
+      </Stack>
+    </Box>
+  );
+}
+
+function TypeBar({ bar }) {
+  const tone = bar.isPattern ? "danger" : "neutral";
+  return (
+    <Inline space="space.150" alignBlock="center">
+      <Box xcss={labelColumn}>
+        <Text>{bar.label}</Text>
+      </Box>
+      <Box xcss={barColumn}>
+        <Box xcss={trackStyle}>
+          <Box xcss={FILL[tone][bar.step]} />
+        </Box>
+      </Box>
+      <Box xcss={countColumn}>
+        <Text>{plural(bar.distinctCustomers, "customer")}</Text>
+      </Box>
+    </Inline>
+  );
+}
+
+function TicketRow({ row, siteUrl, patternCategories }) {
+  const isPatternType = row.category && patternCategories.has(row.category);
+  return (
+    <Box xcss={row.isCurrent ? rowCurrentStyle : rowStyle}>
+      <Stack space="space.050">
+        <Inline space="space.100" alignBlock="center" spread="space-between">
+          <Inline space="space.100" alignBlock="center">
+            <Link href={`${siteUrl}/browse/${row.key}`} openNewTab>
+              {row.key}
+            </Link>
+            <Text>{row.summary}</Text>
+          </Inline>
+          <Lozenge appearance={isPatternType ? "removed" : "default"}>
+            {row.categoryLabel || "Not sorted"}
+          </Lozenge>
+        </Inline>
+        <Inline space="space.200" alignBlock="center">
+          <Text size="small" color="color.text.subtle">
+            {row.customerName}
+          </Text>
+          <Text size="small" color="color.text.subtle">
+            {row.status}
+          </Text>
+          <Text size="small" color="color.text.subtle">
+            {formatDate(row.created)}
+          </Text>
+          {row.isCurrent && <Lozenge appearance="new">This ticket</Lozenge>}
+        </Inline>
+      </Stack>
+    </Box>
+  );
 }
 
 function PatternView({ result, siteUrl }) {
   const [showTickets, setShowTickets] = useState(false);
-  const badge = LEVEL_BADGE[result.level] || LEVEL_BADGE.none;
+
+  const verdict = buildVerdict(result);
+  const bars = buildBars(result.report, result.minDistinctCustomers);
+  const notes = buildNotes(result);
+  const orderCheck = buildOrderCheck(result);
+  const patternCategories = new Set(
+    bars.filter((bar) => bar.isPattern).map((bar) => bar.category),
+  );
 
   return (
-    <Stack space="space.100">
+    <Stack space="space.200">
       <Inline space="space.100" alignBlock="center">
-        <Lozenge appearance={badge.appearance} isBold>
-          {badge.label}
-        </Lozenge>
         <Text weight="bold">{result.vendor}</Text>
+        <Text color="color.text.subtle">last {result.windowDays} days</Text>
       </Inline>
 
-      <Text>{headline(result)}</Text>
+      <Box xcss={BANNER[verdict.tone]}>
+        <Stack space="space.100">
+          <Inline space="space.100" alignBlock="center">
+            <Lozenge appearance={verdict.lozenge} isBold>
+              {verdict.title}
+            </Lozenge>
+            {verdict.typeLabel && <Lozenge>{verdict.typeLabel}</Lozenge>}
+          </Inline>
+          <Text>{verdict.body}</Text>
+        </Stack>
+      </Box>
 
-      <Text size="small" color="color.text.subtle">
-        {plural(result.ticketCount, "counted ticket")}, each customer counted
-        once. Reports are customer claims, not confirmed faults, and include all
-        complaint types.
-      </Text>
+      <Inline space="space.100">
+        <Tile
+          value={verdict.customers}
+          label={`Customers: ${verdict.scopeLabel}`}
+          hint={`${verdict.needed} needed for a pattern`}
+        />
+        <Tile
+          value={result.ticketCount}
+          label="Tickets for this dealer"
+          hint="All complaint types"
+        />
+      </Inline>
 
-      {result.currentExcluded && (
-        <Text size="small" color="color.text.subtle">
-          This ticket was resolved as not the vendor's fault, so it is not
-          counted.
-        </Text>
+      {orderCheck && <OrderCheck check={orderCheck} />}
+
+      {bars.length > 0 && (
+        <Stack space="space.100">
+          <Text weight="bold">By complaint type</Text>
+          {bars.map((bar) => (
+            <TypeBar key={bar.category} bar={bar} />
+          ))}
+        </Stack>
       )}
-      {result.excludedCount > 0 && !result.currentExcluded && (
-        <Text size="small" color="color.text.subtle">
-          {plural(result.excludedCount, "ticket")} resolved as not the vendor's
-          fault {result.excludedCount === 1 ? "is" : "are"} excluded.
-        </Text>
-      )}
-      {result.unattributedCount > 0 && (
-        <Text size="small" color="color.text.subtle">
-          {plural(result.unattributedCount, "ticket")} with no identifiable
-          customer {result.unattributedCount === 1 ? "is" : "are"} not counted.
-        </Text>
-      )}
-      {result.scanLimitReached && (
-        <Text size="small" color="color.text.subtle">
-          Only the most recent tickets were scanned, so the real count may be
-          higher.
-        </Text>
+
+      {notes.length > 0 && (
+        <Stack space="space.050">
+          {notes.map((note) => (
+            <Text key={note} size="small" color="color.text.subtle">
+              {note}
+            </Text>
+          ))}
+        </Stack>
       )}
 
       {result.rows.length > 0 && (
-        <Button
-          appearance="subtle"
-          onClick={() => setShowTickets(!showTickets)}
-        >
-          {showTickets
-            ? "Hide tickets"
-            : `Show tickets (${result.ticketCount})`}
-        </Button>
-      )}
-
-      {showTickets && (
-        <Stack space="space.075">
-          {result.rows.map((row) => (
-            <Stack key={row.key} space="space.025">
-              <Inline space="space.075" alignBlock="center">
-                <Link href={`${siteUrl}/browse/${row.key}`} openNewTab>
-                  {row.key}
-                </Link>
-                <Text>{row.summary}</Text>
-                {row.isCurrent && <Lozenge>This ticket</Lozenge>}
-              </Inline>
-              <Text size="small" color="color.text.subtle">
-                {[row.customerName, row.status, formatDate(row.created)]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </Text>
+        <Stack space="space.100">
+          <Inline alignBlock="center" spread="space-between">
+            <Text weight="bold">Evidence</Text>
+            <Button
+              appearance="subtle"
+              onClick={() => setShowTickets(!showTickets)}
+            >
+              {showTickets
+                ? "Hide tickets"
+                : `Show tickets (${result.ticketCount})`}
+            </Button>
+          </Inline>
+          {showTickets && (
+            <Stack>
+              {result.rows.map((row) => (
+                <TicketRow
+                  key={row.key}
+                  row={row}
+                  siteUrl={siteUrl}
+                  patternCategories={patternCategories}
+                />
+              ))}
+              {result.rowsTruncated && (
+                <Text size="small" color="color.text.subtle">
+                  Showing the most recent {result.rows.length} tickets.
+                </Text>
+              )}
             </Stack>
-          ))}
-          {result.rowsTruncated && (
-            <Text size="small" color="color.text.subtle">
-              Showing the most recent {result.rows.length} tickets.
-            </Text>
           )}
         </Stack>
       )}
+
+      <Text size="small" color="color.text.subtle">
+        Each customer is counted once per type. Reports are customer claims, not
+        confirmed faults.
+      </Text>
     </Stack>
   );
 }
@@ -227,7 +421,7 @@ const App = () => {
   };
 
   return (
-    <Stack space="space.150">
+    <Stack space="space.200">
       <Inline space="space.100" alignBlock="center" spread="space-between">
         <Heading size="small">Dealer pattern</Heading>
         <Button appearance="subtle" onClick={refresh} isDisabled={loading}>

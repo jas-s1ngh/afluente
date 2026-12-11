@@ -1,0 +1,11 @@
+{
+  "name": "afluente-proxy",
+  "version": "1.0.0",
+  "description": "Classification-only proxy for the Afluente Forge app",
+  "main": "index.mjs",
+  "type": "module",
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "license": "MIT"
+}

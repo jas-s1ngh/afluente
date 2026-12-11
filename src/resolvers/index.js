@@ -1,19 +1,24 @@
 import Resolver from "@forge/resolver";
 import api, { route } from "@forge/api";
+import { kvs } from "@forge/kvs";
 import { CONFIG } from "../config";
 import {
   findFieldByName,
   normalizeFieldValue,
   buildVendorJql,
   summarizePattern,
+  collectCandidates,
+  searchFields,
 } from "../core/pattern";
+import { buildCategoryReport, categoryLabel } from "../core/categories";
+import { classifyCandidates, withTimeout } from "../core/classify-flow";
 
 const resolver = new Resolver();
 
 // Fetches up to MAX_ISSUES_SCANNED issues for a JQL query, following Jira's
 // token-based pagination. Runs as the current user (.asUser()), so agents only
 // ever see tickets they already have permission to view.
-async function searchIssues(jql, fieldId) {
+async function searchIssues(jql, fieldId, extraFieldIds = []) {
   const collected = [];
   let nextPageToken = null;
 
@@ -21,14 +26,7 @@ async function searchIssues(jql, fieldId) {
     const body = {
       jql,
       maxResults: CONFIG.PAGE_SIZE,
-      fields: [
-        "summary",
-        "status",
-        "resolution",
-        "reporter",
-        "created",
-        fieldId,
-      ],
+      fields: searchFields(fieldId, extraFieldIds),
     };
     if (nextPageToken) body.nextPageToken = nextPageToken;
 
@@ -58,6 +56,46 @@ async function searchIssues(jql, fieldId) {
   // We stopped at the safety cap while more results existed. Counts are then a
   // lower bound, which errs on the safe side (never over-accuses a vendor).
   return { issues: collected, truncated: true };
+}
+
+// Builds the classifier call. Returns null when the Lambda is not configured,
+// which makes the flow report "unavailable" instead of failing.
+function buildPostBatch() {
+  const proxyUrl = process.env.AFLUENTE_PROXY_URL;
+  const proxySecret = process.env.AFLUENTE_PROXY_SECRET;
+  if (!proxyUrl || !proxySecret) return null;
+
+  return async (tickets) => {
+    const res = await withTimeout(
+      api.fetch(proxyUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-afluente-secret": proxySecret,
+        },
+        body: JSON.stringify({ tickets }),
+      }),
+      CONFIG.CLASSIFY_TIMEOUT_MS,
+    );
+    if (!res.ok) throw new Error(`Classifier returned HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data || !Array.isArray(data.results)) {
+      throw new Error("Classifier returned an unexpected response");
+    }
+    return data.results;
+  };
+}
+
+// What the panel needs for the "Ordered / Shipped" card of the current ticket.
+function buildOrderSummary(candidates, issueKey, configured, report) {
+  const current = candidates.find((c) => c.key === issueKey);
+  return {
+    configured,
+    orderedSku: current?.orderedSku || null,
+    shippedSku: current?.shippedSku || null,
+    productName: current?.productName || null,
+    check: report?.orderCheckByKey?.[issueKey] || "unknown",
+  };
 }
 
 // getPattern: the single call the panel makes.
@@ -130,8 +168,34 @@ resolver.define("getPattern", async (req) => {
       };
     }
 
+    // Optional order-check fields (case 3 safeguard). Same rule as the vendor
+    // field: found by exact name, and never guessed if missing or ambiguous.
+    const orderedField = findFieldByName(
+      issue.names,
+      CONFIG.ORDERED_SKU_FIELD_NAME,
+    );
+    const shippedField = findFieldByName(
+      issue.names,
+      CONFIG.SHIPPED_SKU_FIELD_NAME,
+    );
+    const productField = findFieldByName(
+      issue.names,
+      CONFIG.PRODUCT_NAME_FIELD_NAME,
+    );
+    const orderFields = {
+      ordered: orderedField.id,
+      shipped: shippedField.id,
+      product: productField.id,
+    };
+    // The gate needs BOTH SKU fields. Without them it stays off.
+    const orderConfigured = Boolean(orderFields.ordered && orderFields.shipped);
+
     // Step 4: fetch candidates, then count with the exact-match rules.
-    const { issues, truncated } = await searchIssues(jql, fieldId);
+    const { issues, truncated } = await searchIssues(
+      jql,
+      fieldId,
+      Object.values(orderFields).filter(Boolean),
+    );
     const summary = summarizePattern({
       issues,
       vendor,
@@ -140,7 +204,62 @@ resolver.define("getPattern", async (req) => {
       config: CONFIG,
     });
 
-    return { state: "ok", ...summary, scanLimitReached: truncated };
+    // Step 5 (Layer 2): sort the complaints into types. This can never break
+    // the panel; if anything goes wrong the Layer 1 counts are still returned.
+    const common = { vendor, fieldId, currentKey: issueKey, config: CONFIG };
+    const { candidates } = collectCandidates({
+      issues,
+      ...common,
+      orderFields,
+    });
+
+    let classification = { status: "unavailable", reason: "error" };
+    let report = null;
+    try {
+      const flow = await classifyCandidates({
+        candidates,
+        currentKey: issueKey,
+        config: CONFIG,
+        deps: {
+          kvsGet: (key) => kvs.get(key),
+          kvsSet: (key, value) => kvs.set(key, value),
+          postBatch: buildPostBatch(),
+        },
+      });
+      classification = {
+        status: flow.status,
+        reason: flow.reason,
+        skipped: flow.skipped,
+      };
+      report = buildCategoryReport({
+        candidates,
+        classifications: flow.byKey,
+        currentKey: issueKey,
+        config: CONFIG,
+      });
+    } catch (err) {
+      console.error("Classification step failed:", err);
+    }
+
+    // Show each ticket's type in the list, only where we actually have one.
+    const rows = summary.rows.map((row) => {
+      const category = report?.categoryByKey?.[row.key] || null;
+      return {
+        ...row,
+        category,
+        categoryLabel: category ? categoryLabel(category) : null,
+      };
+    });
+
+    return {
+      state: "ok",
+      ...summary,
+      rows,
+      scanLimitReached: truncated,
+      classification,
+      report,
+      order: buildOrderSummary(candidates, issueKey, orderConfigured, report),
+    };
   } catch (err) {
     console.error("getPattern failed:", err);
     return {

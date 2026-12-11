@@ -1,4 +1,4 @@
-// Afluente Layer 1 tests. Run with: npm test
+// Afluente tests (Layers 1 and 2). Run with: npm test
 // Uses only Node's built-in assert, so there is nothing extra to install.
 import assert from "node:assert/strict";
 import {
@@ -6,7 +6,38 @@ import {
   normalizeFieldValue,
   buildVendorJql,
   summarizePattern,
+  collectCandidates,
+  searchFields,
 } from "../src/core/pattern.js";
+import {
+  adfToText,
+  ticketText,
+  textHash,
+  chunk,
+  usableCategory,
+  buildCategoryReport,
+  categoryLabel,
+  isCaseCategory,
+} from "../src/core/categories.js";
+import {
+  classifyCandidates,
+  withTimeout,
+  cacheKeyFor,
+} from "../src/core/classify-flow.js";
+import {
+  plural,
+  buildVerdict,
+  buildBars,
+  buildNotes,
+  fillStep,
+  buildOrderCheck,
+} from "../src/core/verdict.js";
+import {
+  normalizeSku,
+  orderCheck,
+  isSuppressedByOrder,
+} from "../src/core/order-check.js";
+import { CATEGORIES as LAMBDA_CATEGORIES } from "../lambda-afluente/index.mjs";
 import {
   CLASSIFICATION_CATEGORIES,
   listRules,
@@ -40,15 +71,20 @@ function issue(key, vendor, accountId, resolution = null) {
 }
 
 let passed = 0;
+const pending = [];
 function test(name, fn) {
-  try {
-    fn();
-    passed += 1;
-    console.log(`  ok  ${name}`);
-  } catch (err) {
-    console.error(`FAIL  ${name}\n      ${err.message}`);
-    process.exitCode = 1;
-  }
+  // Runs sync or async tests; async ones are awaited before the summary prints.
+  const run = async () => {
+    try {
+      await fn();
+      passed += 1;
+      console.log(`  ok  ${name}`);
+    } catch (err) {
+      console.error(`FAIL  ${name}\n      ${err.message}`);
+      process.exitCode = 1;
+    }
+  };
+  pending.push(run);
 }
 
 // ---- findFieldByName ----
@@ -287,5 +323,866 @@ test("rule registry exposes only independently implemented cases", () => {
     [1, 2, 4],
   );
 });
+
+// =====================  Layer 2: categories  =====================
+const CFG = {
+  ...CONFIG,
+  USABLE_CONFIDENCE: ["high", "medium"],
+  CLASSIFY_BATCH_SIZE: 25,
+  MAX_CLASSIFY_PER_LOAD: 50,
+  CACHE_READ_CHUNK: 20,
+};
+
+test("adfToText flattens nested Atlassian document text", () => {
+  const adf = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "The lamp" },
+          { type: "hardBreak" },
+          { type: "text", text: "arrived cracked." },
+        ],
+      },
+      { type: "paragraph", content: [{ type: "text", text: "Please help." }] },
+    ],
+  };
+  assert.equal(adfToText(adf), "The lamp arrived cracked. Please help.");
+});
+test("adfToText tolerates strings, null and junk", () => {
+  assert.equal(adfToText("plain text"), "plain text");
+  assert.equal(adfToText(null), "");
+  assert.equal(adfToText({ type: "weird", content: [{ nope: 1 }] }), "");
+});
+test("ticketText joins summary and description and caps the length", () => {
+  const text = ticketText({
+    summary: "Broken lamp",
+    description: "x".repeat(900),
+  });
+  assert.ok(text.startsWith("Broken lamp. xxx"));
+  assert.equal(text.length, 600);
+  assert.equal(ticketText({}), "");
+});
+test("textHash is stable and changes with the text", () => {
+  assert.equal(textHash("abc"), textHash("abc"));
+  assert.notEqual(textHash("abc"), textHash("abd"));
+});
+test("chunk splits evenly and keeps the remainder", () => {
+  assert.deepEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+  assert.deepEqual(chunk([], 3), []);
+});
+test("usableCategory needs a known category and enough confidence", () => {
+  assert.equal(
+    usableCategory({ category: "late", confidence: "high" }, CFG),
+    "late",
+  );
+  assert.equal(
+    usableCategory({ category: "late", confidence: "medium" }, CFG),
+    "late",
+  );
+  assert.equal(
+    usableCategory({ category: "late", confidence: "low" }, CFG),
+    null,
+  );
+  assert.equal(
+    usableCategory({ category: "approve_refund", confidence: "high" }, CFG),
+    null,
+  );
+  assert.equal(usableCategory(null, CFG), null);
+});
+test("labels and case flags come from the rule registry", () => {
+  assert.equal(categoryLabel("defective"), "Defective item");
+  assert.equal(categoryLabel("customer_error"), "Customer-side issue");
+  assert.equal(categoryLabel("nonsense"), "Unclassified");
+  assert.equal(isCaseCategory("late"), true);
+  assert.equal(isCaseCategory("customer_error"), false);
+});
+test("the Lambda and the Forge app agree on the category list", () => {
+  assert.deepEqual([...LAMBDA_CATEGORIES], [...CLASSIFICATION_CATEGORIES]);
+});
+
+test("collectCandidates keeps accountId and text for counted tickets", () => {
+  const { candidates } = collectCandidates({
+    issues: [issue("S-1", "Acme", "a"), issue("S-2", "Acme", null)],
+    vendor: "Acme",
+    fieldId: FIELD,
+    currentKey: "S-1",
+    config: CONFIG,
+  });
+  assert.equal(candidates.length, 2);
+  assert.equal(candidates[0].accountId, "a");
+  assert.equal(candidates[0].text, "Ticket S-1");
+  assert.equal(candidates[1].accountId, null);
+});
+
+function cand(key, accountId) {
+  return { key, accountId, text: `text ${key}` };
+}
+const ans = (category, confidence = "high") => ({ category, confidence });
+
+test("3 customers with defective complaints is a defective pattern for the current ticket", () => {
+  const candidates = [cand("A-1", "a"), cand("A-2", "b"), cand("A-3", "c")];
+  const r = buildCategoryReport({
+    candidates,
+    classifications: {
+      "A-1": ans("defective"),
+      "A-2": ans("defective"),
+      "A-3": ans("defective"),
+    },
+    currentKey: "A-1",
+    config: CFG,
+  });
+  assert.equal(r.current.category, "defective");
+  assert.equal(r.current.distinctCustomers, 3);
+  assert.equal(r.current.level, "pattern");
+});
+test("types are counted separately, not blended", () => {
+  const candidates = [
+    cand("A-1", "a"),
+    cand("A-2", "b"),
+    cand("A-3", "c"),
+    cand("A-4", "d"),
+  ];
+  const r = buildCategoryReport({
+    candidates,
+    classifications: {
+      "A-1": ans("defective"),
+      "A-2": ans("defective"),
+      "A-3": ans("late"),
+      "A-4": ans("late"),
+    },
+    currentKey: "A-1",
+    config: CFG,
+  });
+  assert.equal(r.current.level, "below_threshold");
+  assert.equal(
+    r.categories.find((c) => c.category === "late").distinctCustomers,
+    2,
+  );
+});
+test("one customer filing three defective tickets counts once", () => {
+  const candidates = [cand("A-1", "a"), cand("A-2", "a"), cand("A-3", "a")];
+  const classifications = Object.fromEntries(
+    candidates.map((c) => [c.key, ans("defective")]),
+  );
+  const r = buildCategoryReport({
+    candidates,
+    classifications,
+    currentKey: "A-1",
+    config: CFG,
+  });
+  assert.equal(r.current.distinctCustomers, 1);
+  assert.equal(r.current.level, "isolated");
+  assert.equal(r.current.ticketCount, 3);
+});
+test("low confidence and unknown answers stay unclassified and are never counted", () => {
+  const candidates = [cand("A-1", "a"), cand("A-2", "b"), cand("A-3", "c")];
+  const r = buildCategoryReport({
+    candidates,
+    classifications: {
+      "A-1": ans("defective", "low"),
+      "A-2": ans("approve_refund"),
+      // A-3 has no answer at all
+    },
+    currentKey: "A-1",
+    config: CFG,
+  });
+  assert.equal(r.unclassifiedCount, 3);
+  assert.equal(r.current, null);
+  assert.deepEqual(r.categories, []);
+});
+test("customer-side tickets are shown but never become a pattern", () => {
+  const candidates = [cand("A-1", "a"), cand("A-2", "b"), cand("A-3", "c")];
+  const classifications = Object.fromEntries(
+    candidates.map((c) => [c.key, ans("customer_error")]),
+  );
+  const r = buildCategoryReport({
+    candidates,
+    classifications,
+    currentKey: "A-1",
+    config: CFG,
+  });
+  assert.equal(r.current.isCase, false);
+  assert.equal(r.current.level, "info");
+  assert.equal(r.current.distinctCustomers, 3);
+});
+test("tickets without an identifiable customer do not count as customers", () => {
+  const candidates = [cand("A-1", null), cand("A-2", null), cand("A-3", null)];
+  const classifications = Object.fromEntries(
+    candidates.map((c) => [c.key, ans("late")]),
+  );
+  const r = buildCategoryReport({
+    candidates,
+    classifications,
+    currentKey: "A-1",
+    config: CFG,
+  });
+  assert.equal(r.categories[0].distinctCustomers, 0);
+  assert.notEqual(r.categories[0].level, "pattern");
+});
+
+// =====================  Layer 2: classification flow  =====================
+function makeCandidates(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    key: `T-${i + 1}`,
+    accountId: `c${i}`,
+    text: `complaint ${i + 1}`,
+  }));
+}
+function makeDeps({ cache = {}, post } = {}) {
+  const calls = { get: 0, set: [], post: [] };
+  const deps = {
+    kvsGet: async (key) => {
+      calls.get += 1;
+      return cache[key] ?? null;
+    },
+    kvsSet: async (key, value) => {
+      calls.set.push([key, value]);
+    },
+    postBatch:
+      post === null
+        ? null
+        : async (tickets) => {
+            calls.post.push(tickets.map((t) => t.id));
+            return post
+              ? post(tickets)
+              : tickets.map((t) => ({
+                  id: t.id,
+                  category: "defective",
+                  confidence: "high",
+                }));
+          },
+  };
+  return { deps, calls };
+}
+
+test("flow: everything cached means no classifier call", async () => {
+  const cands = makeCandidates(3);
+  const cache = Object.fromEntries(
+    cands.map((c) => [cacheKeyFor(c.key, c.text), ans("late")]),
+  );
+  const { deps, calls } = makeDeps({ cache });
+  const r = await classifyCandidates({
+    candidates: cands,
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.equal(r.status, "ok");
+  assert.equal(calls.post.length, 0);
+  assert.equal(r.byKey["T-2"].category, "late");
+});
+test("flow: misses are classified in one batch and cached", async () => {
+  const { deps, calls } = makeDeps();
+  const r = await classifyCandidates({
+    candidates: makeCandidates(3),
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.equal(r.status, "ok");
+  assert.equal(calls.post.length, 1);
+  assert.equal(calls.set.length, 3);
+});
+test("flow: the current ticket is classified first", async () => {
+  const { deps, calls } = makeDeps();
+  await classifyCandidates({
+    candidates: makeCandidates(5),
+    currentKey: "T-4",
+    deps,
+    config: CFG,
+  });
+  assert.equal(calls.post[0][0], "T-4");
+});
+test("flow: 60 tickets means batches of 25, a cap of 50 and a partial status", async () => {
+  const { deps, calls } = makeDeps();
+  const r = await classifyCandidates({
+    candidates: makeCandidates(60),
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.deepEqual(
+    calls.post.map((b) => b.length),
+    [25, 25],
+  );
+  assert.equal(r.status, "partial");
+  assert.equal(r.reason, "per_load_cap");
+  assert.equal(r.skipped, 10);
+});
+test("flow: a failing classifier gives unavailable and never throws", async () => {
+  const { deps } = makeDeps({
+    post: () => {
+      throw new Error("502");
+    },
+  });
+  const r = await classifyCandidates({
+    candidates: makeCandidates(3),
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.equal(r.status, "unavailable");
+  assert.equal(r.reason, "classifier_failed");
+  assert.deepEqual(r.byKey, {});
+});
+test("flow: a failing classifier with cached answers is partial", async () => {
+  const cands = makeCandidates(3);
+  const cache = { [cacheKeyFor("T-1", "complaint 1")]: ans("late") };
+  const { deps } = makeDeps({
+    cache,
+    post: () => {
+      throw new Error("down");
+    },
+  });
+  const r = await classifyCandidates({
+    candidates: cands,
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.equal(r.status, "partial");
+  assert.equal(r.byKey["T-1"].category, "late");
+});
+test("flow: no proxy configured is reported as unavailable, not an error", async () => {
+  const { deps } = makeDeps({ post: null });
+  const r = await classifyCandidates({
+    candidates: makeCandidates(2),
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.equal(r.status, "unavailable");
+  assert.equal(r.reason, "not_configured");
+});
+test("flow: unclear answers are kept but not cached, so they are retried", async () => {
+  const { deps, calls } = makeDeps({
+    post: (tickets) =>
+      tickets.map((t) => ({ id: t.id, category: null, confidence: null })),
+  });
+  const r = await classifyCandidates({
+    candidates: makeCandidates(2),
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.equal(calls.set.length, 0);
+  assert.equal(r.byKey["T-1"].category, null);
+});
+test("flow: ids we never asked about are ignored", async () => {
+  const { deps } = makeDeps({
+    post: () => [
+      { id: "T-999", category: "late", confidence: "high" },
+      { id: "T-1", category: "late", confidence: "high" },
+    ],
+  });
+  const r = await classifyCandidates({
+    candidates: makeCandidates(1),
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.equal(r.byKey["T-999"], undefined);
+  assert.equal(r.byKey["T-1"].category, "late");
+});
+test("flow: a corrupted cache entry is ignored and re-classified", async () => {
+  const cache = {
+    [cacheKeyFor("T-1", "complaint 1")]: {
+      category: "bogus",
+      confidence: "high",
+    },
+  };
+  const { deps, calls } = makeDeps({ cache });
+  await classifyCandidates({
+    candidates: makeCandidates(1),
+    currentKey: "T-1",
+    deps,
+    config: CFG,
+  });
+  assert.equal(calls.post.length, 1);
+});
+test("flow: an edited ticket text gets a new cache key", () => {
+  assert.notEqual(
+    cacheKeyFor("T-1", "old text"),
+    cacheKeyFor("T-1", "new text"),
+  );
+});
+test("withTimeout rejects when the promise is too slow and passes fast ones through", async () => {
+  await assert.rejects(withTimeout(new Promise(() => {}), 20), /Timed out/);
+  assert.equal(await withTimeout(Promise.resolve(7), 50), 7);
+});
+
+test("the Jira search always asks for the description (the classifier needs it)", () => {
+  const fields = searchFields("customfield_10050");
+  assert.ok(fields.includes("description"));
+  assert.ok(fields.includes("summary"));
+  assert.ok(fields.includes("customfield_10050"));
+  assert.ok(fields.includes("reporter"));
+});
+test("a ticket's text, and so its cache key, changes when its description changes", () => {
+  const before = ticketText({
+    summary: "Seed ticket",
+    description: "generic placeholder",
+  });
+  const after = ticketText({
+    summary: "Seed ticket",
+    description: {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "The lamp arrived cracked." }],
+        },
+      ],
+    },
+  });
+  assert.notEqual(before, after);
+  assert.notEqual(cacheKeyFor("ORD-1", before), cacheKeyFor("ORD-1", after));
+});
+
+// =====================  Panel view-model (verdict.js)  =====================
+function baseResult(over = {}) {
+  return {
+    vendor: "Acme Supply",
+    level: "pattern",
+    distinctCustomers: 4,
+    ticketCount: 4,
+    windowDays: 30,
+    minDistinctCustomers: 3,
+    excludedCount: 0,
+    unattributedCount: 0,
+    currentExcluded: false,
+    scanLimitReached: false,
+    classification: { status: "ok" },
+    report: null,
+    ...over,
+  };
+}
+const defectiveEntry = (distinct, level) => ({
+  category: "defective",
+  label: "Defective item",
+  isCase: true,
+  distinctCustomers: distinct,
+  ticketCount: distinct,
+  level,
+});
+
+test("plural handles one and many", () => {
+  assert.equal(plural(1, "customer"), "1 customer");
+  assert.equal(plural(3, "customer"), "3 customers");
+});
+test("verdict: a typed pattern is a red banner naming the complaint type", () => {
+  const v = buildVerdict(
+    baseResult({
+      report: {
+        current: defectiveEntry(3, "pattern"),
+        categories: [defectiveEntry(3, "pattern")],
+        unclassifiedCount: 0,
+      },
+    }),
+  );
+  assert.equal(v.tone, "danger");
+  assert.equal(v.title, "Pattern detected");
+  assert.equal(v.typeLabel, "Defective item");
+  assert.equal(v.customers, 3);
+  assert.ok(v.body.includes('"defective item" problems'));
+});
+test("verdict: one customer in the type is an isolated report in a neutral banner", () => {
+  const v = buildVerdict(
+    baseResult({
+      report: {
+        current: defectiveEntry(1, "isolated"),
+        categories: [defectiveEntry(1, "isolated")],
+        unclassifiedCount: 0,
+      },
+    }),
+  );
+  assert.equal(v.tone, "neutral");
+  assert.equal(v.title, "Isolated report");
+  assert.ok(v.body.startsWith("Only 1 customer has reported a"));
+});
+test("verdict: two customers is below the threshold and says what is needed", () => {
+  const v = buildVerdict(
+    baseResult({
+      report: {
+        current: defectiveEntry(2, "below_threshold"),
+        categories: [],
+        unclassifiedCount: 0,
+      },
+    }),
+  );
+  assert.equal(v.tone, "warning");
+  assert.ok(v.body.includes("A pattern needs 3."));
+});
+test("verdict: a customer-side ticket never shows a dealer pattern", () => {
+  const entry = {
+    category: "customer_error",
+    label: "Customer-side issue",
+    isCase: false,
+    distinctCustomers: 3,
+    level: "info",
+  };
+  const v = buildVerdict(
+    baseResult({
+      report: { current: entry, categories: [entry], unclassifiedCount: 0 },
+    }),
+  );
+  assert.equal(v.tone, "neutral");
+  assert.equal(v.title, "Customer-side issue");
+  assert.equal(v.typeLabel, null);
+});
+test("verdict: with no usable type it falls back to the all-types count", () => {
+  const v = buildVerdict(baseResult({ report: null }));
+  assert.equal(v.title, "Pattern detected");
+  assert.equal(v.typeLabel, null);
+  assert.equal(v.scopeLabel, "All complaint types");
+  assert.equal(v.customers, 4);
+  assert.ok(v.body.includes("issues with this dealer"));
+});
+test("verdict: no countable reports", () => {
+  const v = buildVerdict(
+    baseResult({ level: "none", distinctCustomers: 0, report: null }),
+  );
+  assert.equal(v.title, "No countable reports");
+  assert.equal(v.tone, "neutral");
+});
+
+test("fillStep snaps to 10% and always shows a sliver for non-zero values", () => {
+  assert.equal(fillStep(3, 3), 100);
+  assert.equal(fillStep(1, 3), 30);
+  assert.equal(fillStep(0, 3), 0);
+  assert.equal(fillStep(1, 100), 10);
+  assert.equal(fillStep(5, 0), 0);
+});
+test("bars are scaled against the threshold, so a short bar means 'not there yet'", () => {
+  const report = {
+    categories: [
+      defectiveEntry(3, "pattern"),
+      {
+        category: "late",
+        label: "Late delivery",
+        isCase: true,
+        distinctCustomers: 1,
+        ticketCount: 1,
+        level: "isolated",
+      },
+    ],
+  };
+  const bars = buildBars(report, 3);
+  assert.equal(bars[0].step, 100);
+  assert.equal(bars[0].isPattern, true);
+  assert.equal(bars[1].step, 30);
+  assert.equal(bars[1].isPattern, false);
+  assert.deepEqual(buildBars(null, 3), []);
+});
+test("notes: unavailable classifier, exclusions and scan limits are all explained", () => {
+  assert.ok(
+    buildNotes(
+      baseResult({ classification: { status: "unavailable" } }),
+    )[0].includes("unavailable"),
+  );
+  assert.ok(
+    buildNotes(baseResult({ report: { unclassifiedCount: 2 } }))[0].includes(
+      "2 tickets could not be sorted",
+    ),
+  );
+  assert.ok(
+    buildNotes(baseResult({ currentExcluded: true }))[0].includes(
+      "This ticket was resolved",
+    ),
+  );
+  assert.ok(
+    buildNotes(baseResult({ excludedCount: 1 }))[0].includes(
+      "1 ticket resolved",
+    ),
+  );
+  assert.ok(
+    buildNotes(baseResult({ unattributedCount: 2 }))[0].includes(
+      "no identifiable customer",
+    ),
+  );
+  assert.ok(
+    buildNotes(baseResult({ scanLimitReached: true }))[0].includes(
+      "most recent tickets",
+    ),
+  );
+  assert.deepEqual(buildNotes(baseResult()), []);
+});
+
+// =====================  Case 3: order check and gate  =====================
+test("SKUs are compared after trimming, case and spacing are normalised", () => {
+  assert.equal(normalizeSku("  mug-blue "), "MUG-BLUE");
+  assert.equal(normalizeSku("MUG   BLUE"), "MUG BLUE");
+  assert.equal(normalizeSku(""), null);
+  assert.equal(normalizeSku(null), null);
+  assert.equal(normalizeSku({}), null);
+});
+test("orderCheck: match, mismatch and unknown", () => {
+  assert.equal(
+    orderCheck({ orderedSku: "mug-blue", shippedSku: "MUG-BLUE " }),
+    "match",
+  );
+  assert.equal(
+    orderCheck({ orderedSku: "MUG-BLUE", shippedSku: "MUG-RED" }),
+    "mismatch",
+  );
+  assert.equal(
+    orderCheck({ orderedSku: "MUG-BLUE", shippedSku: null }),
+    "unknown",
+  );
+  assert.equal(
+    orderCheck({ orderedSku: null, shippedSku: "MUG-RED" }),
+    "unknown",
+  );
+  assert.equal(orderCheck({}), "unknown");
+});
+test("only wrong-item claims with a matching order are suppressed", () => {
+  assert.equal(isSuppressedByOrder("wrong_item", "match"), true);
+  assert.equal(isSuppressedByOrder("wrong_item", "mismatch"), false);
+  assert.equal(isSuppressedByOrder("wrong_item", "unknown"), false);
+  assert.equal(isSuppressedByOrder("defective", "match"), false);
+  assert.equal(isSuppressedByOrder("late", "match"), false);
+});
+test("searchFields can include the order-check fields without duplicates", () => {
+  const fields = searchFields("customfield_1", [
+    "customfield_2",
+    "customfield_3",
+    "customfield_2",
+    null,
+  ]);
+  assert.deepEqual(
+    fields.filter((f) => f.startsWith("customfield")),
+    ["customfield_1", "customfield_2", "customfield_3"],
+  );
+});
+test("collectCandidates carries ordered, shipped and product name", () => {
+  const i = issue("S-1", "Acme", "a");
+  i.fields.customfield_20 = "mug-blue";
+  i.fields.customfield_21 = "MUG-RED";
+  i.fields.customfield_22 = "Blue mug";
+  const { candidates } = collectCandidates({
+    issues: [i],
+    vendor: "Acme",
+    fieldId: FIELD,
+    currentKey: "S-1",
+    config: CONFIG,
+    orderFields: {
+      ordered: "customfield_20",
+      shipped: "customfield_21",
+      product: "customfield_22",
+    },
+  });
+  assert.equal(candidates[0].orderedSku, "mug-blue");
+  assert.equal(candidates[0].shippedSku, "MUG-RED");
+  assert.equal(candidates[0].productName, "Blue mug");
+});
+test("collectCandidates without order fields leaves them null", () => {
+  const { candidates } = collectCandidates({
+    issues: [issue("S-1", "Acme", "a")],
+    vendor: "Acme",
+    fieldId: FIELD,
+    currentKey: "S-1",
+    config: CONFIG,
+  });
+  assert.equal(candidates[0].orderedSku, null);
+});
+
+function wrongItem(key, accountId, orderedSku, shippedSku) {
+  return { key, accountId, text: `t ${key}`, orderedSku, shippedSku };
+}
+test("gate: a false wrong-item claim is moved out of the dealer pattern", () => {
+  const candidates = [
+    wrongItem("W-1", "a", "MUG-BLUE", "MUG-BLUE"),
+    wrongItem("W-2", "b", "MUG-BLUE", "MUG-BLUE"),
+    wrongItem("W-3", "c", "MUG-BLUE", "MUG-BLUE"),
+  ];
+  const classifications = Object.fromEntries(
+    candidates.map((c) => [c.key, ans("wrong_item")]),
+  );
+  const r = buildCategoryReport({
+    candidates,
+    classifications,
+    currentKey: "W-1",
+    config: CFG,
+  });
+  assert.equal(r.suppressedCount, 3);
+  assert.equal(
+    r.categories.find((c) => c.category === "wrong_item"),
+    undefined,
+  );
+  assert.equal(r.currentCategory, "order_matches");
+  assert.equal(r.current.isCase, false);
+  assert.equal(r.current.label, "Matches order record");
+});
+test("gate: claims the order records confirm are counted and marked corroborated", () => {
+  const candidates = [
+    wrongItem("W-1", "a", "MUG-BLUE", "MUG-RED"),
+    wrongItem("W-2", "b", "MUG-BLUE", "MUG-RED"),
+    wrongItem("W-3", "c", "MUG-BLUE", null),
+  ];
+  const classifications = Object.fromEntries(
+    candidates.map((c) => [c.key, ans("wrong_item")]),
+  );
+  const r = buildCategoryReport({
+    candidates,
+    classifications,
+    currentKey: "W-1",
+    config: CFG,
+  });
+  const entry = r.categories.find((c) => c.category === "wrong_item");
+  assert.equal(entry.distinctCustomers, 3);
+  assert.equal(entry.corroborated, 2);
+  assert.equal(entry.level, "pattern");
+  assert.equal(r.suppressedCount, 0);
+});
+test("gate: missing SKUs never suppress and never corroborate", () => {
+  const candidates = [wrongItem("W-1", "a", null, null)];
+  const r = buildCategoryReport({
+    candidates,
+    classifications: { "W-1": ans("wrong_item") },
+    currentKey: "W-1",
+    config: CFG,
+  });
+  const entry = r.categories.find((c) => c.category === "wrong_item");
+  assert.equal(entry.distinctCustomers, 1);
+  assert.equal(entry.corroborated, 0);
+  assert.equal(r.orderCheckByKey["W-1"], "unknown");
+});
+test("gate: matching SKUs do not suppress a defective or late claim", () => {
+  const candidates = [
+    wrongItem("D-1", "a", "X", "X"),
+    wrongItem("L-1", "b", "X", "X"),
+  ];
+  const r = buildCategoryReport({
+    candidates,
+    classifications: { "D-1": ans("defective"), "L-1": ans("late") },
+    currentKey: "D-1",
+    config: CFG,
+  });
+  assert.equal(r.suppressedCount, 0);
+  assert.equal(r.currentCategory, "defective");
+});
+test("gate: a mix of false and genuine claims leaves only the genuine ones in the pattern", () => {
+  const candidates = [
+    wrongItem("W-1", "a", "A", "A"),
+    wrongItem("W-2", "b", "B", "C"),
+    wrongItem("W-3", "c", "D", "E"),
+    wrongItem("W-4", "d", "F", "G"),
+  ];
+  const classifications = Object.fromEntries(
+    candidates.map((c) => [c.key, ans("wrong_item")]),
+  );
+  const r = buildCategoryReport({
+    candidates,
+    classifications,
+    currentKey: "W-2",
+    config: CFG,
+  });
+  const entry = r.categories.find((c) => c.category === "wrong_item");
+  assert.equal(entry.distinctCustomers, 3);
+  assert.equal(entry.corroborated, 3);
+  assert.equal(r.suppressedCount, 1);
+});
+
+test("verdict: a suppressed ticket says it matches the order record", () => {
+  const entry = {
+    category: "order_matches",
+    label: "Matches order record",
+    isCase: false,
+    distinctCustomers: 1,
+    level: "info",
+    corroborated: 0,
+  };
+  const v = buildVerdict(
+    baseResult({
+      report: {
+        current: entry,
+        currentCategory: "order_matches",
+        categories: [entry],
+        unclassifiedCount: 0,
+      },
+    }),
+  );
+  assert.equal(v.title, "Matches order record");
+  assert.equal(v.tone, "neutral");
+  assert.ok(v.body.includes("does not count against the dealer"));
+});
+test("verdict: a wrong-item pattern states how many claims the order records confirm", () => {
+  const entry = {
+    category: "wrong_item",
+    label: "Wrong item",
+    isCase: true,
+    distinctCustomers: 3,
+    level: "pattern",
+    corroborated: 2,
+  };
+  const v = buildVerdict(
+    baseResult({
+      report: {
+        current: entry,
+        currentCategory: "wrong_item",
+        categories: [entry],
+        unclassifiedCount: 0,
+      },
+    }),
+  );
+  assert.ok(v.body.endsWith("2 of 3 are confirmed by order records."));
+});
+test("order card: shown for wrong-item claims only, with both SKUs and the outcome", () => {
+  const report = { currentCategory: "wrong_item" };
+  const c = buildOrderCheck(
+    baseResult({
+      report,
+      order: {
+        configured: true,
+        orderedSku: "MUG-BLUE",
+        shippedSku: "MUG-RED",
+        productName: "Blue mug",
+        check: "mismatch",
+      },
+    }),
+  );
+  assert.equal(c.ordered, "MUG-BLUE");
+  assert.equal(c.shipped, "MUG-RED");
+  assert.equal(c.productName, "Blue mug");
+  assert.equal(c.lozenge, "removed");
+  assert.equal(
+    buildOrderCheck(
+      baseResult({
+        report: { currentCategory: "defective" },
+        order: { configured: true, check: "match" },
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    buildOrderCheck(baseResult({ report, order: { configured: false } })),
+    null,
+  );
+  assert.equal(buildOrderCheck(baseResult({ report })), null);
+});
+test("order card: missing SKUs say 'Not recorded' and 'No order data'", () => {
+  const c = buildOrderCheck(
+    baseResult({
+      report: { currentCategory: "wrong_item" },
+      order: { configured: true, check: "unknown" },
+    }),
+  );
+  assert.equal(c.ordered, "Not recorded");
+  assert.equal(c.label, "No order data");
+});
+test("notes: a wrong-item claim says the order check is off when the fields are missing", () => {
+  const notes = buildNotes(
+    baseResult({
+      report: { currentCategory: "wrong_item", unclassifiedCount: 0 },
+      order: { configured: false },
+    }),
+  );
+  assert.ok(notes.some((n) => n.includes("Order check is off")));
+});
+
+// Run every registered test in order, then print the summary.
+for (const run of pending) await run();
 
 console.log(`\n${passed} tests passed`);

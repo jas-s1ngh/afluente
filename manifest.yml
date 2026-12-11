@@ -16,10 +16,14 @@ resources:
 permissions:
   scopes:
     - read:jira-work
+    - storage:app
+  external:
+    fetch:
+      backend:
+        - "sthsuswaov5cab5oaath7ikdym0uewof.lambda-url.ap-southeast-2.on.aws"
 app:
   runtime:
     name: nodejs24.x
     memoryMB: 256
     architecture: arm64
-  # KEEP the id that `forge create` generated for you. Replace this line with it.
   id: ari:cloud:ecosystem::app/16305c76-aa7b-4c10-8562-54732aea9d07

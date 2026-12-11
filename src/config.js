@@ -11,8 +11,16 @@ export const CONFIG = {
   // of guessing. This is a deliberate design rule, never an AI fallback.
   VENDOR_FIELD_NAME: "Vendor",
 
+  // Order check (the case 3 safeguard). All three are plain text fields on the
+  // ticket, filled by an order integration, automation or an agent.
+  // The SKU fields are what the gate compares; the product name is display only.
+  // If the two SKU fields do not exist the gate stays off and says so.
+  ORDERED_SKU_FIELD_NAME: "Ordered SKU",
+  SHIPPED_SKU_FIELD_NAME: "Shipped SKU",
+  PRODUCT_NAME_FIELD_NAME: "Product name",
+
   // Only tickets created within this many days count toward a pattern.
-  WINDOW_DAYS: 30,
+  WINDOW_DAYS: 90,
 
   // A pattern needs this many DISTINCT customers. One customer filing several
   // tickets (true or false) still counts once, so a single person can never
@@ -35,4 +43,19 @@ export const CONFIG = {
   PAGE_SIZE: 100,
   MAX_ISSUES_SCANNED: 200,
   MAX_ROWS_RETURNED: 25,
+
+  // Complaint classification (Layer 2). The model only sorts free text into a
+  // fixed list of categories; the app does all counting.
+  // Only answers with one of these confidence levels are used. A "low"
+  // confidence answer is treated as unclassified, never as a guess.
+  USABLE_CONFIDENCE: ["high", "medium"],
+  // Tickets sent to the classifier per request (the Lambda allows at most 25).
+  CLASSIFY_BATCH_SIZE: 25,
+  // Tickets not yet classified that we classify on one panel load. The rest
+  // are picked up on the next Refresh. The current ticket always goes first.
+  MAX_CLASSIFY_PER_LOAD: 50,
+  // Give up on the classifier after this long and show counts without types.
+  CLASSIFY_TIMEOUT_MS: 18000,
+  // How many cache lookups run at once.
+  CACHE_READ_CHUNK: 20,
 };

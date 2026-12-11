@@ -1,3 +1,5 @@
+import { ticketText } from "./categories.js";
+
 // Afluente core logic (Layer 1). Everything here is a PURE function: no Forge
 // calls, no network. That keeps it deterministic and easy to unit test.
 //
@@ -88,20 +90,38 @@ export function buildVendorJql({ fieldId, schemaType, vendor, windowDays }) {
   return `${clause} AND created >= -${days}d ORDER BY created DESC`;
 }
 
-// Counts the pattern for one vendor from a list of Jira issues.
+// The Jira fields the search must return. Kept here (not inline in the
+// resolver) so a test can guarantee "description" is always requested: without
+// it the classifier would only ever see ticket titles.
+export function searchFields(vendorFieldId, extraFieldIds = []) {
+  const fields = [
+    "summary",
+    "description",
+    "status",
+    "resolution",
+    "reporter",
+    "created",
+    vendorFieldId,
+    ...extraFieldIds,
+  ];
+  return [...new Set(fields.filter(Boolean))];
+}
+
+// Collects the tickets that count toward a vendor's pattern, applying the
+// deterministic rules. Returns the counted tickets plus what was left out.
 //
 // Rules (all deterministic, no AI):
 //   1. Exact vendor match only (case-insensitive). Fuzzy JQL hits are dropped.
 //   2. Tickets resolved with an excluded resolution are not counted.
-//   3. Customers are counted ONCE each (by reporter accountId).
-//   4. Tickets with no identifiable customer are never counted as a customer.
-//   5. A "pattern" needs at least MIN_DISTINCT_CUSTOMERS distinct customers.
-export function summarizePattern({
+//   3. Tickets with no identifiable customer are kept for display but their
+//      accountId is null, so they never count as a customer.
+export function collectCandidates({
   issues,
   vendor,
   fieldId,
   currentKey,
   config,
+  orderFields = {},
 }) {
   const wantedVendor = String(vendor || "")
     .trim()
@@ -110,8 +130,7 @@ export function summarizePattern({
     (config.EXCLUDED_RESOLUTIONS || []).map((r) => String(r).toLowerCase()),
   );
 
-  const customers = new Set();
-  const rows = [];
+  const candidates = [];
   let excludedCount = 0;
   let unattributedCount = 0;
   let currentExcluded = false;
@@ -133,32 +152,67 @@ export function summarizePattern({
       continue;
     }
 
-    // Rules 3 and 4: distinct customers only; unknown customers never count.
+    // Rule 3: unknown customers are shown but never counted as customers.
     const accountId = fields.reporter?.accountId || null;
-    if (accountId) {
-      customers.add(accountId);
-    } else {
-      unattributedCount += 1;
-    }
+    if (!accountId) unattributedCount += 1;
 
-    rows.push({
+    candidates.push({
       key: issue.key,
+      accountId,
       summary: fields.summary || "",
       status: fields.status?.name || "",
       created: fields.created || null,
       customerName: fields.reporter?.displayName || "Unknown customer",
       isCurrent: issue.key === currentKey,
+      text: ticketText(fields),
+      // Order-check data, when those fields exist on the ticket.
+      orderedSku: orderFields.ordered
+        ? normalizeFieldValue(fields[orderFields.ordered])
+        : null,
+      shippedSku: orderFields.shipped
+        ? normalizeFieldValue(fields[orderFields.shipped])
+        : null,
+      productName: orderFields.product
+        ? normalizeFieldValue(fields[orderFields.product])
+        : null,
     });
   }
 
+  return { candidates, excludedCount, unattributedCount, currentExcluded };
+}
+
+// Counts the pattern for one vendor from a list of Jira issues (all complaint
+// types together). Customers are counted ONCE each, and a "pattern" needs at
+// least MIN_DISTINCT_CUSTOMERS distinct customers.
+export function summarizePattern({
+  issues,
+  vendor,
+  fieldId,
+  currentKey,
+  config,
+}) {
+  const { candidates, excludedCount, unattributedCount, currentExcluded } =
+    collectCandidates({ issues, vendor, fieldId, currentKey, config });
+
+  const customers = new Set(
+    candidates.filter((c) => c.accountId).map((c) => c.accountId),
+  );
   const distinctCustomers = customers.size;
 
-  // Rule 5: classify the result.
   let level;
   if (distinctCustomers >= config.MIN_DISTINCT_CUSTOMERS) level = "pattern";
   else if (distinctCustomers === 1) level = "isolated";
   else if (distinctCustomers === 0) level = "none";
   else level = "below_threshold";
+
+  const rows = candidates.map((c) => ({
+    key: c.key,
+    summary: c.summary,
+    status: c.status,
+    created: c.created,
+    customerName: c.customerName,
+    isCurrent: c.isCurrent,
+  }));
 
   return {
     vendor,
