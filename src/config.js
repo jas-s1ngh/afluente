@@ -58,4 +58,19 @@ export const CONFIG = {
   CLASSIFY_TIMEOUT_MS: 18000,
   // How many cache lookups run at once.
   CACHE_READ_CHUNK: 20,
+
+  // Dealer overview page and the Rovo agent.
+  // Tickets scanned across ALL dealers in the window.
+  OVERVIEW_MAX_ISSUES: 300,
+  // Tickets sorted into complaint types on one overview load (the rest are
+  // picked up on the next Refresh).
+  OVERVIEW_MAX_CLASSIFY: 75,
+  // Give up on the analyst after this long (the agent then answers with plain figures).
+  ANALYZE_TIMEOUT_MS: 15000,
+  // Evidence rows kept per dealer.
+  OVERVIEW_TICKETS_PER_DEALER: 10,
+  // Dealers returned to the page, and dealers/tickets kept in the analyst snapshot.
+  OVERVIEW_MAX_DEALERS: 30,
+  SNAPSHOT_MAX_DEALERS: 15,
+  SNAPSHOT_TICKETS_PER_DEALER: 6,
 };

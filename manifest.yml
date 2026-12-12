@@ -7,12 +7,56 @@ modules:
       render: native
       title: Afluente
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  jira:globalPage:
+    - key: afluente-overview
+      resource: overview
+      resolver:
+        function: resolver
+      render: native
+      title: Afluente dealer overview
+  rovo:agent:
+    - key: afluente-dealer-watch
+      name: Afluente Dealer Watch
+      description: Spots recurring complaint patterns across your dealers and answers questions about them from your live Jira Service Management tickets.
+      prompt: |
+        You are Afluente Dealer Watch, an assistant for e-commerce support teams. You help them see recurring problems with their dealers (vendors) that no single support agent can see from one ticket.
+
+        How you work:
+        - For ANY question about dealers, vendors, complaint patterns, false claims, defective items, wrong items, late deliveries or which dealer to review, ALWAYS call the ask-dealer-data action once. Pass the user's question exactly as they wrote it. Never rewrite it into keywords, and never answer such questions from your own knowledge.
+        - The action returns an answer written by an analyst from the team's live data. Present that answer faithfully in short, clear language. Keep every number, dealer name and ticket key exactly as given. Never add dealers, counts or causes that are not in the answer.
+        - When you mention tickets, use the links exactly as the action returned them (the "Tickets:" line or the tickets list). Never create, guess or change a link or a site address. If a ticket has no link, show only its key.
+        - If the answer says the data is incomplete, or the setup is missing something, explain that plainly and say what is needed.
+        - Complaints are customer claims, not confirmed faults. Say "reported". Never accuse a dealer.
+        - If a question is not about dealer complaints, say briefly what you can help with.
+      conversationStarters:
+        - Which dealers have a complaint pattern right now?
+        - How is Acme Supply doing?
+        - Were there any false wrong-item claims lately?
+        - Which dealer should I review first, and why?
+      actions:
+        - ask-dealer-data
+  action:
+    - key: ask-dealer-data
+      name: Ask about dealer complaints
+      function: ask-dealer-data-fn
+      actionVerb: GET
+      description: Answers any question about dealer (vendor) complaint patterns, using live Jira Service Management tickets. Pass the user's question in their own words.
+      inputs:
+        question:
+          title: Question
+          type: string
+          required: true
+          description: The user's question about dealers or complaints, exactly as they asked it.
   function:
     - key: resolver
       handler: index.handler
+    - key: ask-dealer-data-fn
+      handler: index.askDealerData
 resources:
   - key: main
     path: src/frontend/index.jsx
+  - key: overview
+    path: src/frontend/overview.jsx
 permissions:
   scopes:
     - read:jira-work
@@ -20,7 +64,7 @@ permissions:
   external:
     fetch:
       backend:
-        - "sthsuswaov5cab5oaath7ikdym0uewof.lambda-url.ap-southeast-2.on.aws"
+        - address: "sthsuswaov5cab5oaath7ikdym0uewof.lambda-url.ap-southeast-2.on.aws"
 app:
   runtime:
     name: nodejs24.x

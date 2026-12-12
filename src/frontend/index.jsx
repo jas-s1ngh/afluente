@@ -150,7 +150,7 @@ for (let step = 0; step <= 100; step += 10) {
     width: `${step}%`,
   });
   FILL.neutral[step] = xcss({
-    backgroundColor: "color.background.neutral.bold",
+    backgroundColor: "color.background.information.bold",
     borderRadius: "radius.small",
     height: "8px",
     width: `${step}%`,

@@ -9,7 +9,10 @@ import {
   summarizePattern,
   collectCandidates,
   searchFields,
+  groupByVendor,
+  buildVendorPresenceJql,
 } from "../core/pattern";
+import { summarizeDealers } from "../core/overview";
 import { buildCategoryReport, categoryLabel } from "../core/categories";
 import { classifyCandidates, withTimeout } from "../core/classify-flow";
 
@@ -18,11 +21,16 @@ const resolver = new Resolver();
 // Fetches up to MAX_ISSUES_SCANNED issues for a JQL query, following Jira's
 // token-based pagination. Runs as the current user (.asUser()), so agents only
 // ever see tickets they already have permission to view.
-async function searchIssues(jql, fieldId, extraFieldIds = []) {
+async function searchIssues(
+  jql,
+  fieldId,
+  extraFieldIds = [],
+  maxIssues = CONFIG.MAX_ISSUES_SCANNED,
+) {
   const collected = [];
   let nextPageToken = null;
 
-  while (collected.length < CONFIG.MAX_ISSUES_SCANNED) {
+  while (collected.length < maxIssues) {
     const body = {
       jql,
       maxResults: CONFIG.PAGE_SIZE,
@@ -266,6 +274,144 @@ resolver.define("getPattern", async (req) => {
       state: "error",
       message: "Could not compute the pattern for this ticket.",
     };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Dealer overview (every dealer at once). Used by the overview page; the same
+// function feeds the Rovo agent.
+// ---------------------------------------------------------------------------
+
+// The site's field list, as { id -> name } and { id -> schema type }.
+async function fetchFieldCatalog() {
+  const res = await api.asUser().requestJira(route`/rest/api/3/field`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) throw new Error(`Could not list fields (HTTP ${res.status})`);
+  const fields = await res.json();
+  const names = {};
+  const types = {};
+  for (const field of fields) {
+    names[field.id] = field.name;
+    types[field.id] = field.schema?.type || null;
+  }
+  return { names, types };
+}
+
+// The site's real web address, for links. Never guessed: if Jira will not tell
+// us, links are simply left out.
+async function fetchSiteUrl() {
+  try {
+    const res = await api.asUser().requestJira(route`/rest/api/3/serverInfo`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const info = await res.json();
+    return typeof info.baseUrl === "string"
+      ? info.baseUrl.replace(/\/+$/, "")
+      : null;
+  } catch (err) {
+    console.warn(`Could not read the site address: ${err.message}`);
+    return null;
+  }
+}
+
+export async function loadOverview() {
+  const catalog = await fetchFieldCatalog();
+
+  const vendorField = findFieldByName(catalog.names, CONFIG.VENDOR_FIELD_NAME);
+  if (vendorField.ambiguous) {
+    return { state: "ambiguous_field", fieldName: CONFIG.VENDOR_FIELD_NAME };
+  }
+  if (!vendorField.id) {
+    return { state: "not_configured", fieldName: CONFIG.VENDOR_FIELD_NAME };
+  }
+  const fieldId = vendorField.id;
+
+  const jql = buildVendorPresenceJql({
+    fieldId,
+    windowDays: CONFIG.WINDOW_DAYS,
+  });
+  if (!jql)
+    return { state: "unsupported_field", fieldName: CONFIG.VENDOR_FIELD_NAME };
+
+  const orderFields = {
+    ordered: findFieldByName(catalog.names, CONFIG.ORDERED_SKU_FIELD_NAME).id,
+    shipped: findFieldByName(catalog.names, CONFIG.SHIPPED_SKU_FIELD_NAME).id,
+    product: findFieldByName(catalog.names, CONFIG.PRODUCT_NAME_FIELD_NAME).id,
+  };
+
+  const { issues, truncated } = await searchIssues(
+    jql,
+    fieldId,
+    Object.values(orderFields).filter(Boolean),
+    CONFIG.OVERVIEW_MAX_ISSUES,
+  );
+
+  // One group per dealer, each run through the same deterministic rules as the
+  // single-ticket panel.
+  const groups = groupByVendor(issues, fieldId).map((group) => ({
+    vendor: group.vendor,
+    ...collectCandidates({
+      issues: group.issues,
+      vendor: group.vendor,
+      fieldId,
+      currentKey: null,
+      config: CONFIG,
+      orderFields,
+    }),
+  }));
+
+  // Sort the complaints into types (cached; the rest on the next Refresh).
+  const allCandidates = groups.flatMap((group) => group.candidates);
+  let classification = { status: "unavailable", reason: "error", skipped: 0 };
+  let byKey = {};
+  try {
+    const flow = await classifyCandidates({
+      candidates: allCandidates,
+      currentKey: null,
+      config: {
+        ...CONFIG,
+        MAX_CLASSIFY_PER_LOAD: CONFIG.OVERVIEW_MAX_CLASSIFY,
+      },
+      deps: {
+        kvsGet: (key) => kvs.get(key),
+        kvsSet: (key, value) => kvs.set(key, value),
+        postBatch: buildPostBatch(),
+      },
+    });
+    byKey = flow.byKey;
+    classification = {
+      status: flow.status,
+      reason: flow.reason,
+      skipped: flow.skipped,
+    };
+  } catch (err) {
+    console.error("Overview classification failed:", err);
+  }
+
+  const summary = summarizeDealers({
+    groups,
+    classifications: byKey,
+    config: CONFIG,
+  });
+  return {
+    state: "ok",
+    ...summary,
+    windowDays: CONFIG.WINDOW_DAYS,
+    minDistinctCustomers: CONFIG.MIN_DISTINCT_CUSTOMERS,
+    classification,
+    scanLimitReached: truncated,
+    siteUrl: await fetchSiteUrl(),
+  };
+}
+
+resolver.define("getOverview", async () => {
+  try {
+    return await loadOverview();
+  } catch (err) {
+    console.error("getOverview failed:", err);
+    return { state: "error", message: "Could not build the dealer overview." };
   }
 });
 

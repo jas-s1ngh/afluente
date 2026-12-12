@@ -1,6 +1,7 @@
 // Afluente tests (Layers 1 and 2). Run with: npm test
 // Uses only Node's built-in assert, so there is nothing extra to install.
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import {
   findFieldByName,
   normalizeFieldValue,
@@ -8,7 +9,14 @@ import {
   summarizePattern,
   collectCandidates,
   searchFields,
+  groupByVendor,
+  buildVendorPresenceJql,
 } from "../src/core/pattern.js";
+import {
+  summarizeDealers,
+  buildSnapshot,
+  plainSummary,
+} from "../src/core/overview.js";
 import {
   adfToText,
   ticketText,
@@ -37,6 +45,11 @@ import {
   orderCheck,
   isSuppressedByOrder,
 } from "../src/core/order-check.js";
+import {
+  answerQuestion,
+  setupProblemMessage,
+  linkTickets,
+} from "../src/core/ask-flow.js";
 import { CATEGORIES as LAMBDA_CATEGORIES } from "../lambda-afluente/index.mjs";
 import {
   CLASSIFICATION_CATEGORIES,
@@ -1180,6 +1193,399 @@ test("notes: a wrong-item claim says the order check is off when the fields are 
     }),
   );
   assert.ok(notes.some((n) => n.includes("Order check is off")));
+});
+
+// =====================  Dealer overview  =====================
+const OCFG = {
+  ...CFG,
+  OVERVIEW_TICKETS_PER_DEALER: 10,
+  OVERVIEW_MAX_DEALERS: 30,
+  SNAPSHOT_MAX_DEALERS: 15,
+  SNAPSHOT_TICKETS_PER_DEALER: 6,
+};
+
+test("groupByVendor groups case-insensitively and skips tickets without a vendor", () => {
+  const issues = [
+    issue("S-1", "Acme", "a"),
+    issue("S-2", "ACME", "b"),
+    issue("S-3", "Zenith", "c"),
+    issue("S-4", null, "d"),
+  ];
+  const groups = groupByVendor(issues, FIELD);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].vendor, "Acme");
+  assert.equal(groups[0].issues.length, 2);
+});
+test("groupByVendor ignores multi-value vendor fields", () => {
+  const i = issue("S-1", [{ value: "A" }, { value: "B" }], "a");
+  assert.deepEqual(groupByVendor([i], FIELD), []);
+});
+test("presence JQL asks for any vendor in the window, and rejects bad field ids", () => {
+  assert.equal(
+    buildVendorPresenceJql({ fieldId: "customfield_10050", windowDays: 90 }),
+    "cf[10050] is not EMPTY AND created >= -90d ORDER BY created DESC",
+  );
+  assert.equal(
+    buildVendorPresenceJql({ fieldId: "summary", windowDays: 90 }),
+    null,
+  );
+});
+
+function dealerGroup(vendor, rows) {
+  return {
+    vendor,
+    excludedCount: 0,
+    candidates: rows.map(([key, accountId, orderedSku, shippedSku]) => ({
+      key,
+      accountId,
+      summary: `Title ${key}`,
+      status: "To Do",
+      created: "2026-12-01T00:00:00.000+0000",
+      customerName: `Name ${accountId}`,
+      text: `t ${key}`,
+      orderedSku: orderedSku || null,
+      shippedSku: shippedSku || null,
+    })),
+  };
+}
+const answers = (map) =>
+  Object.fromEntries(Object.entries(map).map(([k, c]) => [k, ans(c)]));
+
+test("overview: a dealer with 3 customers on one type is a pattern and ranks first", () => {
+  const groups = [
+    dealerGroup("Zenith", [
+      ["Z-1", "x"],
+      ["Z-2", "y"],
+    ]),
+    dealerGroup("Acme", [
+      ["A-1", "a"],
+      ["A-2", "b"],
+      ["A-3", "c"],
+    ]),
+  ];
+  const o = summarizeDealers({
+    groups,
+    classifications: answers({
+      "Z-1": "late",
+      "Z-2": "late",
+      "A-1": "defective",
+      "A-2": "defective",
+      "A-3": "defective",
+    }),
+    config: OCFG,
+  });
+  assert.equal(o.dealers[0].vendor, "Acme");
+  assert.equal(o.dealers[0].severity, "pattern");
+  assert.equal(o.dealers[1].severity, "watch");
+  assert.equal(o.totals.dealersWithPattern, 1);
+  assert.equal(o.totals.dealersOnWatch, 1);
+  assert.equal(o.totals.tickets, 5);
+});
+test("overview: customers and types are counted per dealer, one customer once", () => {
+  const o = summarizeDealers({
+    groups: [
+      dealerGroup("Acme", [
+        ["A-1", "a"],
+        ["A-2", "a"],
+        ["A-3", "a"],
+      ]),
+    ],
+    classifications: answers({
+      "A-1": "defective",
+      "A-2": "defective",
+      "A-3": "defective",
+    }),
+    config: OCFG,
+  });
+  assert.equal(o.dealers[0].distinctCustomers, 1);
+  assert.equal(o.dealers[0].severity, "clear");
+  assert.equal(o.dealers[0].ticketCount, 3);
+});
+test("overview: false wrong-item claims are filtered and totalled", () => {
+  const o = summarizeDealers({
+    groups: [
+      dealerGroup("Acme", [
+        ["A-1", "a", "X", "X"],
+        ["A-2", "b", "X", "X"],
+        ["A-3", "c", "X", "X"],
+      ]),
+    ],
+    classifications: answers({
+      "A-1": "wrong_item",
+      "A-2": "wrong_item",
+      "A-3": "wrong_item",
+    }),
+    config: OCFG,
+  });
+  assert.equal(o.dealers[0].severity, "clear");
+  assert.equal(o.dealers[0].suppressedCount, 3);
+  assert.equal(o.totals.falseClaimsFiltered, 3);
+});
+test("overview: unsorted tickets are never guessed into a pattern", () => {
+  const o = summarizeDealers({
+    groups: [
+      dealerGroup("Acme", [
+        ["A-1", "a"],
+        ["A-2", "b"],
+        ["A-3", "c"],
+      ]),
+    ],
+    classifications: {},
+    config: OCFG,
+  });
+  assert.equal(o.dealers[0].severity, "clear");
+  assert.equal(o.dealers[0].unclassifiedCount, 3);
+  assert.equal(o.totals.unclassified, 3);
+});
+test("overview: evidence rows are capped per dealer", () => {
+  const rows = Array.from({ length: 14 }, (_, i) => [`A-${i}`, `c${i}`]);
+  const o = summarizeDealers({
+    groups: [dealerGroup("Acme", rows)],
+    classifications: {},
+    config: OCFG,
+  });
+  assert.equal(o.dealers[0].tickets.length, 10);
+  assert.equal(o.dealers[0].ticketsTruncated, true);
+});
+test("snapshot: anonymous customers, short titles, no names", () => {
+  const o = summarizeDealers({
+    groups: [
+      dealerGroup("Acme", [
+        ["A-1", "acct-1"],
+        ["A-2", "acct-2"],
+      ]),
+    ],
+    classifications: answers({ "A-1": "defective", "A-2": "defective" }),
+    config: OCFG,
+  });
+  const snap = buildSnapshot(o, OCFG);
+  const text = JSON.stringify(snap);
+  assert.ok(!text.includes("acct-1"));
+  assert.ok(!text.includes("Name acct-1"));
+  assert.equal(snap.dealers[0].recent[0].customer, "C1");
+  assert.equal(snap.dealers[0].recent[1].customer, "C2");
+  assert.equal(snap.windowDays, OCFG.WINDOW_DAYS);
+  assert.equal(snap.threshold, 3);
+  assert.equal(snap.dealers[0].types[0].type, "Defective item");
+});
+test("plain summary states the facts and never invents", () => {
+  const o = summarizeDealers({
+    groups: [
+      dealerGroup("Acme", [
+        ["A-1", "a"],
+        ["A-2", "b"],
+        ["A-3", "c"],
+      ]),
+    ],
+    classifications: answers({
+      "A-1": "defective",
+      "A-2": "defective",
+      "A-3": "defective",
+    }),
+    config: OCFG,
+  });
+  const text = plainSummary(o, OCFG);
+  assert.ok(text.includes("1 of 1 dealers show a pattern"));
+  assert.ok(text.includes("Acme (pattern): 3 tickets; Defective item: 3"));
+  assert.ok(
+    plainSummary({ dealers: [], totals: {} }, OCFG).startsWith("No dealers"),
+  );
+});
+
+// =====================  Rovo agent: question flow and wiring  =====================
+const okOverview = (over = {}) => ({
+  state: "ok",
+  dealers: [{ vendor: "Acme", severity: "pattern", ticketCount: 4, types: [] }],
+  totals: {
+    dealers: 1,
+    dealersWithPattern: 1,
+    unclassified: 0,
+    falseClaimsFiltered: 0,
+  },
+  ...over,
+});
+function askDeps(over = {}) {
+  const calls = { load: 0, analyze: [] };
+  const deps = {
+    loadOverview: async () => {
+      calls.load += 1;
+      return okOverview({ siteUrl: "https://one-atlas-xltb.atlassian.net" });
+    },
+    buildSnapshot: (o) => ({ dealers: o.dealers }),
+    plainSummary: () => "PLAIN FIGURES",
+    analyze: async (q, snap) => {
+      calls.analyze.push([q, snap]);
+      return { answer: "Acme has a pattern.", citedTickets: ["ORD-1"] };
+    },
+    ...over,
+  };
+  return { deps, calls };
+}
+
+test("ask: an empty question gets a helpful prompt and loads nothing", async () => {
+  const { deps, calls } = askDeps();
+  const r = await answerQuestion({ question: "   ", ...deps });
+  assert.equal(r.source, "none");
+  assert.equal(calls.load, 0);
+});
+test("ask: the question reaches the analyst in the user's own words with the data snapshot", async () => {
+  const { deps, calls } = askDeps();
+  const r = await answerQuestion({
+    question: "  who is worst at late deliveries lately?  ",
+    ...deps,
+  });
+  assert.equal(r.source, "analysis");
+  assert.ok(r.answer.startsWith("Acme has a pattern."));
+  assert.deepEqual(r.tickets, [
+    { key: "ORD-1", url: "https://one-atlas-xltb.atlassian.net/browse/ORD-1" },
+  ]);
+  assert.equal(calls.analyze[0][0], "who is worst at late deliveries lately?");
+  assert.equal(calls.analyze[0][1].dealers[0].vendor, "Acme");
+});
+test("ask: overlong questions are trimmed", async () => {
+  const { deps, calls } = askDeps();
+  await answerQuestion({ question: "q".repeat(900), ...deps });
+  assert.equal(calls.analyze[0][0].length, 500);
+});
+test("ask: when the analyst fails, the plain figures are returned and labelled", async () => {
+  const { deps } = askDeps({
+    analyze: async () => {
+      throw new Error("502");
+    },
+  });
+  const r = await answerQuestion({ question: "hi", ...deps });
+  assert.equal(r.source, "plain");
+  assert.ok(r.answer.includes("PLAIN FIGURES"));
+  assert.ok(r.answer.includes("plain figures"));
+});
+test("ask: when the analyst is not configured, plain figures are returned", async () => {
+  const { deps } = askDeps({ analyze: null });
+  const r = await answerQuestion({ question: "hi", ...deps });
+  assert.equal(r.source, "plain");
+});
+test("ask: unsorted tickets are disclosed in the answer", async () => {
+  const { deps } = askDeps({
+    loadOverview: async () => okOverview({ totals: { unclassified: 3 } }),
+  });
+  const r = await answerQuestion({ question: "hi", ...deps });
+  assert.ok(r.answer.includes("3 tickets are not yet sorted"));
+});
+test("ask: a site without the Vendor field gets an honest explanation, not a guess", async () => {
+  const { deps, calls } = askDeps({
+    loadOverview: async () => ({
+      state: "not_configured",
+      fieldName: "Vendor",
+    }),
+  });
+  const r = await answerQuestion({ question: "hi", ...deps });
+  assert.equal(r.source, "setup");
+  assert.ok(r.answer.includes('no custom field named "Vendor"'));
+  assert.ok(r.answer.includes("never guesses"));
+  assert.equal(calls.analyze.length, 0);
+});
+test("ask: a failure loading the data is reported without throwing", async () => {
+  const { deps } = askDeps({
+    loadOverview: async () => {
+      throw new Error("boom");
+    },
+  });
+  const r = await answerQuestion({ question: "hi", ...deps });
+  assert.equal(r.source, "error");
+});
+test("setup messages cover ambiguous and unsupported fields", () => {
+  assert.ok(
+    setupProblemMessage({
+      state: "ambiguous_field",
+      fieldName: "Vendor",
+    }).includes("more than one"),
+  );
+  assert.ok(
+    setupProblemMessage({
+      state: "unsupported_field",
+      fieldName: "Vendor",
+    }).includes("isn't supported"),
+  );
+});
+
+const manifestText = readFileSync(
+  new URL("../manifest.yml", import.meta.url),
+  "utf8",
+);
+test("manifest wires agent to action to function, and the entry file exports it", () => {
+  assert.ok(manifestText.includes("rovo:agent:"));
+  assert.ok(manifestText.includes("- ask-dealer-data\n"));
+  assert.ok(manifestText.includes("function: ask-dealer-data-fn"));
+  assert.ok(
+    manifestText.includes(
+      "- key: ask-dealer-data-fn\n      handler: index.askDealerData",
+    ),
+  );
+  assert.ok(
+    readFileSync(new URL("../src/index.js", import.meta.url), "utf8").includes(
+      "askDealerData",
+    ),
+  );
+});
+test("manifest uses the current egress form and still names the existing panel and page", () => {
+  assert.ok(manifestText.includes("- address:"));
+  assert.ok(
+    !/backend:\s*\n\s*- "/.test(manifestText),
+    "plain-string egress entry found",
+  );
+  assert.ok(manifestText.includes("key: afluente-issue-panel"));
+  assert.ok(manifestText.includes("key: afluente-overview"));
+});
+test("agent code never acts as the app: only as the signed-in user", () => {
+  const dir = new URL("../src/resolvers/", import.meta.url);
+  for (const file of readdirSync(dir)) {
+    const code = readFileSync(new URL(file, dir), "utf8");
+    assert.ok(!/asApp\s*\(/.test(code), `asApp( found in ${file}`);
+  }
+});
+
+test("links are built from the real site address, never from the app name", () => {
+  const t = linkTickets(
+    ["ORD-1", "ORD-2"],
+    "https://one-atlas-xltb.atlassian.net/",
+  );
+  assert.deepEqual(t, [
+    { key: "ORD-1", url: "https://one-atlas-xltb.atlassian.net/browse/ORD-1" },
+    { key: "ORD-2", url: "https://one-atlas-xltb.atlassian.net/browse/ORD-2" },
+  ]);
+  assert.ok(!JSON.stringify(t).includes("afluente.atlassian.net"));
+});
+test("links: malformed keys are dropped and a missing site address leaves keys without links", () => {
+  assert.deepEqual(
+    linkTickets(
+      ["ORD-1", "not a key", 5, "javascript:alert(1)"],
+      "https://x.atlassian.net",
+    ).map((t) => t.key),
+    ["ORD-1"],
+  );
+  assert.deepEqual(linkTickets(["ORD-1"], null), [{ key: "ORD-1", url: null }]);
+  assert.deepEqual(linkTickets(undefined, "https://x.atlassian.net"), []);
+});
+test("ask: the answer ends with finished links so the agent never has to build one", async () => {
+  const { deps } = askDeps();
+  const r = await answerQuestion({ question: "hi", ...deps });
+  assert.ok(
+    r.answer.includes(
+      "Tickets: [ORD-1](https://one-atlas-xltb.atlassian.net/browse/ORD-1)",
+    ),
+  );
+});
+test("ask: without a site address the answer lists plain keys and no invented links", async () => {
+  const { deps } = askDeps({ loadOverview: async () => okOverview() });
+  const r = await answerQuestion({ question: "hi", ...deps });
+  assert.ok(r.answer.includes("Tickets: ORD-1"));
+  assert.ok(!r.answer.includes("http"));
+});
+test("the agent prompt forbids inventing links", () => {
+  assert.ok(
+    manifestText.includes(
+      "Never create, guess or change a link or a site address",
+    ),
+  );
 });
 
 // Run every registered test in order, then print the summary.

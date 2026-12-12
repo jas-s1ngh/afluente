@@ -107,6 +107,29 @@ export function searchFields(vendorFieldId, extraFieldIds = []) {
   return [...new Set(fields.filter(Boolean))];
 }
 
+// Groups issues by their vendor value (case-insensitive). Issues with no usable
+// single vendor value are left out; they cannot be attributed to a dealer.
+export function groupByVendor(issues, fieldId) {
+  const groups = new Map();
+  for (const issue of issues || []) {
+    const vendor = normalizeFieldValue(issue.fields?.[fieldId]);
+    if (!vendor) continue;
+    const key = vendor.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { vendor, issues: [] });
+    groups.get(key).issues.push(issue);
+  }
+  return [...groups.values()];
+}
+
+// JQL for "every ticket in the window that has any vendor recorded".
+// "is not EMPTY" works for both select and text fields.
+export function buildVendorPresenceJql({ fieldId, windowDays }) {
+  const numericId = String(fieldId || "").replace("customfield_", "");
+  if (!/^\d+$/.test(numericId)) return null;
+  const days = Math.max(1, Math.floor(Number(windowDays) || 30));
+  return `cf[${numericId}] is not EMPTY AND created >= -${days}d ORDER BY created DESC`;
+}
+
 // Collects the tickets that count toward a vendor's pattern, applying the
 // deterministic rules. Returns the counted tickets plus what was left out.
 //
