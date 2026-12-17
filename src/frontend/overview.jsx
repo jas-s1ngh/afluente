@@ -13,6 +13,7 @@ import ForgeReconciler, {
 } from "@forge/react";
 import { invoke, view } from "@forge/bridge";
 import { plural } from "../core/verdict";
+import { SAMPLE_TICKETS, SAMPLE_DEALER_COUNT } from "../core/sample-data";
 
 // Styles use Atlassian design tokens only, so the page matches Jira in light
 // and dark mode.
@@ -222,13 +223,169 @@ function overviewNote(result) {
   return null;
 }
 
+// Shown when no ticket is linked to a dealer yet: one click creates a realistic
+// sample in a project of the person's choice.
+function SampleCard({ onResult }) {
+  const [projects, setProjects] = useState(null);
+  const [error, setError] = useState(null);
+  const [busyKey, setBusyKey] = useState(null);
+
+  useEffect(() => {
+    invoke("listProjects")
+      .then((res) => {
+        if (res.state === "ok") setProjects(res.projects);
+        else setError(res.message);
+      })
+      .catch(() => setError("Could not list your projects."));
+  }, []);
+
+  const load = async (projectKey) => {
+    setBusyKey(projectKey);
+    try {
+      const res = await invoke("loadSampleData", { projectKey });
+      if (res.state === "ok") {
+        const partial = res.failed.length > 0;
+        onResult({
+          appearance: partial ? "warning" : "success",
+          text: `Created ${res.created} sample tickets in ${res.projectKey}. ${
+            partial ? `${res.failed[0]} ` : ""
+          }Dealer search takes a few seconds to catch up, so this page refreshes by itself.`,
+          reload: true,
+        });
+      } else {
+        onResult({ appearance: "error", text: res.message, reload: false });
+      }
+    } catch (err) {
+      console.error("loadSampleData failed:", err);
+      onResult({
+        appearance: "error",
+        text: "Could not load the sample data.",
+        reload: false,
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  return (
+    <Box xcss={CARD.clear}>
+      <Stack space="space.150">
+        <Text weight="bold" size="large">
+          Start with sample data
+        </Text>
+        <Text>
+          {`No ticket is linked to a dealer yet. Load a realistic sample in one click: ${SAMPLE_DEALER_COUNT} dealers and ${SAMPLE_TICKETS.length} tickets, covering defective items, wrong items, late deliveries and missing items, plus false claims for the order check to filter out. Nothing needs to be set up first, and the tickets are labelled so you can remove them in one click.`}
+        </Text>
+        {error && (
+          <Text size="small" color="color.text.subtle">
+            {error}
+          </Text>
+        )}
+        {!error && projects === null && (
+          <Spinner label="Finding your projects" />
+        )}
+        {projects && projects.length === 0 && (
+          <Text size="small" color="color.text.subtle">
+            No projects were found that you can add tickets to.
+          </Text>
+        )}
+        {projects && projects.length > 0 && (
+          <Stack space="space.100">
+            <Text size="small" color="color.text.subtle">
+              Choose where to create the sample tickets:
+            </Text>
+            <Inline space="space.100" shouldWrap>
+              {projects.slice(0, 6).map((project) => (
+                <Button
+                  key={project.key}
+                  appearance="primary"
+                  isDisabled={busyKey !== null}
+                  onClick={() => load(project.key)}
+                >
+                  {busyKey === project.key
+                    ? "Creating tickets..."
+                    : `${project.name} (${project.key})`}
+                </Button>
+              ))}
+            </Inline>
+          </Stack>
+        )}
+      </Stack>
+    </Box>
+  );
+}
+
+// Shown under the dealers when sample tickets exist: one click (and one
+// confirmation) removes them again.
+function SampleFooter({ count, onResult }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const remove = async () => {
+    setBusy(true);
+    try {
+      const res = await invoke("removeSampleData");
+      if (res.state === "ok") {
+        onResult({
+          appearance: res.failed > 0 ? "warning" : "success",
+          text: `Removed ${res.removed} sample tickets${
+            res.failed > 0 ? `; ${res.failed} could not be removed` : ""
+          }.`,
+          reload: true,
+        });
+      } else {
+        onResult({ appearance: "error", text: res.message, reload: false });
+      }
+    } catch (err) {
+      console.error("removeSampleData failed:", err);
+      onResult({
+        appearance: "error",
+        text: "Could not remove the sample data.",
+        reload: false,
+      });
+    } finally {
+      setBusy(false);
+      setConfirming(false);
+    }
+  };
+
+  return (
+    <Inline alignBlock="center" spread="space-between">
+      <Text size="small" color="color.text.subtle">
+        {plural(count, "sample ticket")} included (label afluente-sample).
+      </Text>
+      {confirming ? (
+        <Inline space="space.100">
+          <Button appearance="danger" isDisabled={busy} onClick={remove}>
+            {busy ? "Removing..." : `Yes, delete ${count}`}
+          </Button>
+          <Button
+            appearance="subtle"
+            isDisabled={busy}
+            onClick={() => setConfirming(false)}
+          >
+            Cancel
+          </Button>
+        </Inline>
+      ) : (
+        <Button appearance="subtle" onClick={() => setConfirming(true)}>
+          Remove sample data
+        </Button>
+      )}
+    </Inline>
+  );
+}
+
 const App = () => {
   const [result, setResult] = useState(null);
   const [siteUrl, setSiteUrl] = useState("");
   const [loading, setLoading] = useState(true);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const [sampleNote, setSampleNote] = useState(null);
+
+  // A silent load refreshes the data without flashing the spinner.
+  const load = useCallback(async (silent = false) => {
+    if (silent !== true) setLoading(true);
     try {
       setResult(await invoke("getOverview"));
     } catch (err) {
@@ -247,6 +404,21 @@ const App = () => {
     load();
   }, [load]);
 
+  // After the sample is created or removed: show what happened, then refresh
+  // again a little later, because Jira's search index takes a few seconds.
+  const handleSampleResult = useCallback(
+    (outcome) => {
+      setSampleNote(outcome);
+      if (!outcome.reload) return;
+      load(true);
+      if (typeof setTimeout === "function") {
+        setTimeout(() => load(true), 6000);
+        setTimeout(() => load(true), 14000);
+      }
+    },
+    [load],
+  );
+
   const ok = !loading && result?.state === "ok";
   const note = ok ? overviewNote(result) : null;
 
@@ -257,10 +429,16 @@ const App = () => {
           Recurring complaints per dealer
           {ok ? `, last ${result.windowDays} days` : ""}
         </Text>
-        <Button appearance="subtle" onClick={load} isDisabled={loading}>
+        <Button appearance="subtle" onClick={() => load()} isDisabled={loading}>
           Refresh
         </Button>
       </Inline>
+
+      {sampleNote && (
+        <SectionMessage appearance={sampleNote.appearance}>
+          <Text>{sampleNote.text}</Text>
+        </SectionMessage>
+      )}
 
       {loading && <Spinner label="Building the overview" />}
 
@@ -281,28 +459,30 @@ const App = () => {
 
       {ok && (
         <Stack space="space.250">
-          <Inline space="space.100" alignBlock="stretch">
-            <Tile
-              value={result.totals.dealers}
-              label="Dealers with complaints"
-              hint={`Last ${result.windowDays} days`}
-            />
-            <Tile
-              value={result.totals.dealersWithPattern}
-              label="Dealers with a pattern"
-              hint={`${result.minDistinctCustomers} customers, one type`}
-            />
-            <Tile
-              value={result.totals.tickets}
-              label="Tickets analysed"
-              hint="All complaint types"
-            />
-            <Tile
-              value={result.totals.falseClaimsFiltered}
-              label="False claims filtered"
-              hint="Order matches shipment"
-            />
-          </Inline>
+          {result.dealers.length > 0 && (
+            <Inline space="space.100" alignBlock="stretch">
+              <Tile
+                value={result.totals.dealers}
+                label="Dealers with complaints"
+                hint={`Last ${result.windowDays} days`}
+              />
+              <Tile
+                value={result.totals.dealersWithPattern}
+                label="Dealers with a pattern"
+                hint={`${result.minDistinctCustomers} customers, one type`}
+              />
+              <Tile
+                value={result.totals.tickets}
+                label="Tickets analysed"
+                hint="All complaint types"
+              />
+              <Tile
+                value={result.totals.falseClaimsFiltered}
+                label="False claims filtered"
+                hint="Order matches shipment"
+              />
+            </Inline>
+          )}
 
           {note && (
             <Text size="small" color="color.text.subtle">
@@ -311,15 +491,7 @@ const App = () => {
           )}
 
           {result.dealers.length === 0 ? (
-            <SectionMessage
-              title="No complaints to analyse"
-              appearance="information"
-            >
-              <Text>
-                No tickets with a vendor recorded were created in the last{" "}
-                {result.windowDays} days.
-              </Text>
-            </SectionMessage>
+            <SampleCard onResult={handleSampleResult} />
           ) : (
             <Stack space="space.150">
               {result.dealers.map((dealer) => (
@@ -342,6 +514,12 @@ const App = () => {
               Only the most recent tickets were scanned, so counts may be
               higher.
             </Text>
+          )}
+          {result.sampleCount > 0 && (
+            <SampleFooter
+              count={result.sampleCount}
+              onResult={handleSampleResult}
+            />
           )}
           <Text size="small" color="color.text.subtle">
             Reports are customer claims, not confirmed faults. A pattern needs{" "}

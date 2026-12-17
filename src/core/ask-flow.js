@@ -86,6 +86,16 @@ export async function answerQuestion({
     };
   }
 
+  // Nothing linked to a dealer yet: say how to get data, instead of a blank answer.
+  if ((overview.totals?.dealers || 0) === 0) {
+    return {
+      source: "empty",
+      answer:
+        "No tickets are linked to a dealer yet, so there is nothing to analyse. Open Apps > Afluente and choose Load sample data to explore, or link your own tickets to dealers.",
+      tickets: [],
+    };
+  }
+
   // Be upfront when some tickets are not sorted into complaint types yet.
   const unsorted = overview.totals?.unclassified || 0;
   const caveat =

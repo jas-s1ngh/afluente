@@ -1,65 +1,129 @@
 # Afluente
 
-Afluente helps Jira Service Management agents see whether a customer-reported fulfillment problem is part of a broader pattern tied to a vendor. It reads the Jira **Vendor** field, finds recent matching tickets, and counts distinct customers. A ticket is a report, not proof that a vendor caused a problem.
+**See the dealer problems no single support agent can see.**
 
-## What works today
+Support agents handle one ticket at a time. A dealer that ships cracked lamps to three different customers looks like three unrelated tickets. Afluente traces each customer complaint to the dealer responsible and shows when the same complaint type keeps coming back for that dealer, so a pattern becomes visible after the third customer instead of the thirtieth.
 
-- A Jira issue panel reads the Vendor field from the current issue and reports when that link is missing, unsupported, or ambiguous.
-- For supported single-value text and select-list fields, it searches recent Jira issues, checks the vendor value exactly, and counts each reporter once.
-- Tickets with configured excluded resolutions are left out. The threshold, time window, scan cap, and excluded resolutions are in `src/config.js`.
-- Case matching for Defective, Wrong Item, and Late Delivery is isolated in `src/core/rule-registry.js`. The ordering-error suppression gate and AI text-classification service are not yet implemented.
+It runs inside Jira as a Forge app: a panel on every ticket, a dealer overview page, and a Rovo agent you can simply ask.
 
-## Jira setup
+> Afluente is Spanish for "tributary": many small streams (single complaints) feeding one visible river (a pattern).
 
-1. Install the app from the organizer-provided Forge installation link: **[Afluente installation link]**. The link is generated for the deployed Forge environment; this repository does not contain a public installation link.
-2. In the target Jira site, create or select a Jira Service Management project and add a single-choice select field named **Vendor** to the issue type used for fulfillment requests.
-3. Add the vendors used in the demo as options, for example **Acme Supply** and **Zenith Goods**. Put the field on both the issue create/request form and the agent issue view.
-4. Ensure the installing user and support agents can browse the relevant issues. The app uses the current agent's Jira permissions when it searches.
-5. Open a ticket with Vendor populated and open the Afluente issue panel. Tickets without a usable Vendor value intentionally show an unavailable message rather than guessing from text.
+---
 
-The sample site used during development is `one-atlas-xltb.atlassian.net`, with JSM project `ORD`, request type `Order problem`, and Vendor options Acme Supply and Zenith Goods. Do not point a judge install at that site; use a dedicated test site and installation link.
+## Try it in about three minutes
 
-## Sample data
+You need to be a site admin to install an app.
 
-`scripts/seed.mjs` plans or creates six requests in `ORD` using example.com customer addresses: four Acme Supply reports from four distinct customers (one designated for Declined resolution) and two Zenith Goods reports from one customer. All seeded tickets receive the `afluente-seed` label. The script is idempotent and requires explicit `--apply` for writes; `--dry-run` is read-only. Applying the seed may send invitation emails for newly created customer accounts. It does not create an additional project or seed a ticket in a project without the Vendor field.
+1. **Install** from the link in the Devpost submission and choose your Jira site.
+2. Open **Apps → Afluente** in the left sidebar.
+3. On an empty site you will see **Start with sample data**. Click the project you want. About 19 realistic tickets across 6 dealers are created, and the page refreshes by itself within seconds. Nothing has to be configured in Jira first.
+4. Look around:
+   - **Overview page:** dealers ranked by how serious their pattern is, with one bar per complaint type.
+   - **Open any sample ticket:** the **Afluente** panel shows that ticket's complaint type, how many _different customers_ reported it for the same dealer, and the evidence.
+   - **Order check card:** on wrong-item complaints it compares the ordered and shipped SKU.
+   - **Ask Rovo:** switch to the **Afluente** agent and ask in your own words, for example _"Which dealer should I review first, and why?"_ or _"Were any wrong-item claims not the dealer's fault?"_
+5. **Make it yours:** create a new ticket, open its panel, and use **Link this ticket to a dealer**. Edit a ticket's description and refresh to watch it be re-sorted.
+6. **Clean up:** the overview page has **Remove sample data**, which deletes only the tickets labelled `afluente-sample`.
 
-The Declined example remains unresolved when the project workflow does not expose a valid transition and resolution. Enable that transition in a disposable demo workflow before using it to demonstrate exclusion. Never alter a production workflow for a demo.
+### What the sample data shows
 
-For local seed setup, set `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` in the same PowerShell process, then run `node scripts/seed.mjs --dry-run`. Review the plan before running `node scripts/seed.mjs --apply`. Keep the token in the environment; do not put it in a file or command transcript.
+| Dealer            | What happens                                                              | Case demonstrated                    |
+| ----------------- | ------------------------------------------------------------------------- | ------------------------------------ |
+| Acme Supply       | 3 customers report defective items, 1 late delivery                       | Defective pattern                    |
+| Bluepeak Trading  | 3 genuine wrong items, all confirmed by order records, plus 1 false claim | Wrong item, and the order-check gate |
+| Northwind Parts   | 3 customers report late deliveries                                        | Late delivery pattern                |
+| Cedar Home Supply | 3 customers report items missing from their orders                        | Missing items pattern                |
+| Zenith Goods      | 1 genuine wrong item, 1 false claim the order record disproves            | The gate filters the false claim     |
+| Orbit Wholesale   | 2 defective reports and 1 customer mistake                                | One customer short of a pattern      |
 
-## Trust and data requirements
+---
 
-Afluente does not infer a dealer from product names, descriptions, or AI output. Jira must contain an explicit, populated Vendor field on the ticket, and the field must link the report to the dealer. If there is no reliable link, Afluente says so. This requirement avoids turning text similarity into an unsupported accusation.
+## The rules that make it trustworthy
 
-The current implementation uses the reporter's Jira account ID to count distinct customers. Issues with no identifiable reporter are shown as unattributed and do not increase the customer count. The result describes customer reports, not confirmed vendor faults.
+A wrong accusation against an innocent dealer is worse than showing nothing, so Afluente is deliberately conservative.
+
+- **A complaint is a claim, not evidence.** Results always say _reported_, never _confirmed fault_.
+- **Customers are counted once per type.** One customer filing five tickets, true or false, can never create a pattern. A pattern needs **3 distinct customers** with the same complaint type within **90 days**.
+- **It never guesses a dealer.** The link between a ticket and a dealer is explicit (stored by Afluente, or a custom field you already have). If it is missing the panel says so. Afluente never infers a dealer from ticket text.
+- **The order check filters false wrong-item claims.** If the order record shows the dealer shipped exactly what was ordered, a "wrong item" claim is moved out of the dealer's pattern. If SKUs differ, the claim is counted as _confirmed by order records_. If SKUs are missing, nothing is suppressed and nothing is confirmed.
+- **Anything unclear stays unsorted.** Low-confidence or unrecognised classifier answers are never counted toward a pattern.
+- **Counting is plain code, not AI.** The AI only reads free text and sorts it into a fixed list of categories. It does not identify dealers and does not count.
+
+## Supported complaint types
+
+| #    | Case                                                                                                                                  | Status  |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| 1    | Defective item                                                                                                                        | Built   |
+| 2    | Wrong item shipped (with order check)                                                                                                 | Built   |
+| 3    | Customer ordering error (the false-claim gate)                                                                                        | Built   |
+| 4    | Late delivery                                                                                                                         | Built   |
+| 5    | Missing or incomplete shipment                                                                                                        | Built   |
+| 6–10 | Wrong quantity, packaging or transit damage, counterfeit or mismatched item, size or variant mismatch, expired or near-expiry product | Roadmap |
+
+Each case is an independent rule in a registry (`src/core/rule-registry.js`) with its own tests. Adding one does not touch the counting pipeline.
+
+---
+
+## How it works
+
+```
+Jira ticket ─► Forge resolver ─► deterministic JQL + exact-match counting
+                    │
+                    ├─► complaint type: AWS Lambda ─► Amazon Bedrock model (sorts text into 6 labels)
+                    │        results cached per ticket in Forge storage
+                    │
+                    └─► Rovo agent action ─► same data ─► Lambda analyst (answers only from the data)
+```
+
+- **Forge modules:** `jira:issuePanel`, `jira:globalPage`, `jira:entityProperty`, `rovo:agent`, `action`, UI Kit (React).
+- **Dealer data:** stored on each ticket as the app-owned `afluente` issue property and indexed for search, so no admin setup is needed. If your site already has a custom field named **Vendor**, **Dealer** or **Supplier** (plus optionally **Ordered SKU**, **Shipped SKU**, **Product name**), Afluente uses that too. A field wins over stored data.
+- **The Rovo agent** passes your question, in your own words, to an action. The action computes the dealer overview from live tickets and sends your question plus that data to a language model that may answer only from it. Ticket keys it cites are checked against the real data, and the action returns real links built from your site's address. If the model is unavailable, the agent answers with the plain figures and says so. The agent runs as the person asking, never as the app.
+- **Boundaries:** the agent stays on dealer complaints, does not reveal how it works (whoever asks), does not invent facts, and gives no legal, medical, financial or HR advice.
+
+## Data handling
+
+- Ticket **title and description** (first 600 characters) are sent to an AWS Lambda we operate (AWS ap-southeast-2), which calls Amazon Bedrock to sort the text into a category. The Lambda does not store ticket text and logs only counts and error messages.
+- For questions to the agent, a compact summary is sent: dealer names, counts, ticket keys, titles cut to 100 characters, and **anonymous customer references** (C1, C2...). No customer names or emails.
+- Category labels are cached per ticket in Forge storage so a ticket is only sorted once.
+- The Lambda requires a shared secret held in the app's encrypted environment. Nothing is configured by the person installing the app.
+
+The full policy is in [PRIVACY.md](PRIVACY.md).
+
+## Using it with real tickets
+
+Three ways to link a ticket to a dealer, all explicit:
+
+1. **Panel:** open an unlinked ticket and choose an existing dealer.
+2. **Custom fields:** create a field named `Vendor` (or `Dealer` or `Supplier`), plus optionally `Ordered SKU`, `Shipped SKU` and `Product name`, and fill them from your order system with automation.
+3. **API:** set the `afluente` issue property from any integration:
+
+```
+PUT /rest/api/3/issue/{issueKey}/properties/afluente
+{ "vendor": "Acme Supply", "orderedSku": "LAMP-01", "shippedSku": "LAMP-01",
+  "productName": "Ceramic lamp", "customer": "Maria Santos" }
+```
+
+If `customer` is omitted, the ticket's reporter is the customer.
+
+## Honest limits
+
+- Complaint sorting works best on English text.
+- The overview analyses the most recent 300 linked tickets from the last 90 days, and sorts up to 75 new tickets per load (press Refresh to continue).
+- Jira's search index takes a few seconds to catch up after tickets are linked.
+- The panel's dealer picker only offers dealers that already exist; adding a brand-new dealer is done through a custom field or the API.
+- No trend-over-time view yet: the agent will say it has no history rather than invent one.
+
+## Roadmap
+
+Five more cases (listed above), a month-over-month trend, agent-side correction of a ticket's complaint type, and an admin setting for the field vocabulary.
 
 ## Development
 
-```powershell
+```
 npm install
-npm test
+npm test          # 137 tests: counting rules, order check, gate, sample story, agent flow, manifest wiring
 forge lint
+forge deploy -e development
 ```
 
-The issue panel is implemented with Forge UI Kit in `src/frontend/index.jsx`. Pure matching and counting logic is under `src/core/`; Jira API access is in `src/resolvers/`.
-
-## Future Extensibility
-
-The registry is designed so a case matcher can be added independently. These seven cases are roadmap items, not active detection today:
-
-1. Customer Ordering Error — suppression gate; requires an approved order-record data model before implementation.
-2. Incomplete Shipment.
-3. Quantity Mismatch.
-4. Damaged Packaging.
-5. Missing Components.
-6. Expired or Out-of-Date Product.
-7. Delivery Address or Routing Error.
-
-Any future category must stay within customer-reported fulfillment problems, use explicit evidence, and preserve the deterministic Vendor link and distinct-customer counting rules. AI may classify free text into the approved enum only; it must not identify vendors or count patterns.
-
-## Current limitations
-
-- The panel scan is capped for response time; when the cap is reached it tells the agent that the count may be higher.
-- A Jira workflow must provide a valid done transition and resolution field to resolve the designated Declined sample.
-- Classification currently has no deployed Afluente Lambda integration. The rule registry accepts a validated category but does not classify ticket text.
-- The ordering-error gate is intentionally withheld pending approval of the source-of-truth order fields and representation.
+The classification and analysis Lambda lives in `lambda-afluente/` with its own tests (`node test.mjs`).

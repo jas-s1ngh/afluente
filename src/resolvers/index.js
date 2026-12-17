@@ -4,16 +4,35 @@ import { kvs } from "@forge/kvs";
 import { CONFIG } from "../config";
 import {
   findFieldByName,
-  normalizeFieldValue,
-  buildVendorJql,
+  findFieldByNames,
   summarizePattern,
   collectCandidates,
   searchFields,
   groupByVendor,
+  buildDealerJql,
+  buildAnyDealerJql,
+  buildVendorJql,
   buildVendorPresenceJql,
 } from "../core/pattern";
+import {
+  PROPERTY_KEY,
+  PSEUDO,
+  normalizeIssueData,
+  buildDealerProperty,
+  chooseDealer,
+  dealerNamesFrom,
+} from "../core/ticket-data";
+import {
+  SAMPLE_LABEL,
+  SAMPLE_TICKETS,
+  sampleIssueFields,
+  sampleProperty,
+  pickIssueType,
+  isValidProjectKey,
+  summarizeJiraError,
+} from "../core/sample-data";
 import { summarizeDealers } from "../core/overview";
-import { buildCategoryReport, categoryLabel } from "../core/categories";
+import { buildCategoryReport, categoryLabel, chunk } from "../core/categories";
 import { classifyCandidates, withTimeout } from "../core/classify-flow";
 
 const resolver = new Resolver();
@@ -35,6 +54,7 @@ async function searchIssues(
       jql,
       maxResults: CONFIG.PAGE_SIZE,
       fields: searchFields(fieldId, extraFieldIds),
+      properties: [PROPERTY_KEY],
     };
     if (nextPageToken) body.nextPageToken = nextPageToken;
 
@@ -106,6 +126,64 @@ function buildOrderSummary(candidates, issueKey, configured, report) {
   };
 }
 
+// Searches with the combined query. If Jira rejects it (for example the stored
+// dealer data is not searchable yet) and the site has a custom field, retry
+// with a field-only query, so teams already using the field never lose data.
+async function searchWithFallback(
+  primaryJql,
+  fallbackJql,
+  fieldId,
+  extraFieldIds,
+  maxIssues,
+) {
+  try {
+    return await searchIssues(primaryJql, fieldId, extraFieldIds, maxIssues);
+  } catch (err) {
+    if (!fallbackJql || !/\(400\)/.test(err.message)) throw err;
+    console.warn(
+      `Combined search rejected, using the custom field only: ${err.message}`,
+    );
+    return searchIssues(fallbackJql, fieldId, extraFieldIds, maxIssues);
+  }
+}
+
+// The dealers that already have tickets in the window (no complaint sorting,
+// so it is quick). Used to offer one-click linking on an unlinked ticket.
+async function listDealerNames() {
+  try {
+    const catalog = await fetchFieldCatalog();
+    const vendorField = findFieldByNames(
+      catalog.names,
+      CONFIG.VENDOR_FIELD_NAMES,
+    );
+    if (vendorField.ambiguous) return [];
+    const fieldIds = { vendor: vendorField.id };
+    const jql = buildAnyDealerJql({
+      fieldId: vendorField.id,
+      windowDays: CONFIG.WINDOW_DAYS,
+    });
+    const fallbackJql = vendorField.id
+      ? buildVendorPresenceJql({
+          fieldId: vendorField.id,
+          windowDays: CONFIG.WINDOW_DAYS,
+        })
+      : null;
+    const { issues } = await searchWithFallback(
+      jql,
+      fallbackJql,
+      null,
+      [vendorField.id].filter(Boolean),
+      100,
+    );
+    return dealerNamesFrom(
+      issues.map((raw) => normalizeIssueData(raw, fieldIds)),
+    ).slice(0, 8);
+  } catch (err) {
+    console.warn(`Could not list dealers: ${err.message}`);
+    return [];
+  }
+}
+
 // getPattern: the single call the panel makes.
 //
 // Returns { state, ... } where state is one of:
@@ -129,7 +207,7 @@ resolver.define("getPattern", async (req) => {
     const issueRes = await api
       .asUser()
       .requestJira(
-        route`/rest/api/3/issue/${issueKey}?fields=*all&expand=names,schema`,
+        route`/rest/api/3/issue/${issueKey}?fields=*all&expand=names,schema&properties=afluente`,
       );
 
     if (!issueRes.ok) {
@@ -142,68 +220,74 @@ resolver.define("getPattern", async (req) => {
 
     const issue = await issueRes.json();
 
-    // Step 1: locate the vendor field by name. Never guess.
-    const { id: fieldId, ambiguous } = findFieldByName(
+    // Step 1: locate the optional custom fields by name. Never guess.
+    const vendorField = findFieldByNames(
       issue.names,
-      CONFIG.VENDOR_FIELD_NAME,
+      CONFIG.VENDOR_FIELD_NAMES,
     );
-
-    if (ambiguous) {
+    if (vendorField.ambiguous) {
       return { state: "ambiguous_field", fieldName: CONFIG.VENDOR_FIELD_NAME };
     }
-    if (!fieldId) {
-      return { state: "not_configured", fieldName: CONFIG.VENDOR_FIELD_NAME };
-    }
+    const fieldIds = {
+      vendor: vendorField.id,
+      ordered: findFieldByName(issue.names, CONFIG.ORDERED_SKU_FIELD_NAME).id,
+      shipped: findFieldByName(issue.names, CONFIG.SHIPPED_SKU_FIELD_NAME).id,
+      product: findFieldByName(issue.names, CONFIG.PRODUCT_NAME_FIELD_NAME).id,
+    };
 
-    // Step 2: read this ticket's vendor value.
-    const vendor = normalizeFieldValue(issue.fields?.[fieldId]);
+    // Step 2: read this ticket's dealer, from the custom field or from the
+    // dealer data stored on the ticket. Neither present means the ticket is
+    // unlinked. A dealer is never guessed from the ticket text.
+    const current = normalizeIssueData(issue, fieldIds);
+    const vendor = current.fields[PSEUDO.vendor];
     if (!vendor) {
-      return { state: "no_value", fieldName: CONFIG.VENDOR_FIELD_NAME };
+      return vendorField.id
+        ? { state: "no_value", fieldName: CONFIG.VENDOR_FIELD_NAME }
+        : { state: "unlinked", dealers: await listDealerNames() };
     }
 
-    // Step 3: build the search. Unsupported field types are reported, not worked around.
-    const schemaType = issue.schema?.[fieldId]?.type || null;
-    const jql = buildVendorJql({
-      fieldId,
+    // Step 3: every ticket for this dealer, from either source.
+    const schemaType = vendorField.id
+      ? issue.schema?.[vendorField.id]?.type || null
+      : null;
+    const jql = buildDealerJql({
+      fieldId: vendorField.id,
       schemaType,
       vendor,
       windowDays: CONFIG.WINDOW_DAYS,
     });
-    if (!jql) {
-      return {
-        state: "unsupported_field",
-        fieldName: CONFIG.VENDOR_FIELD_NAME,
-      };
-    }
 
-    // Optional order-check fields (case 3 safeguard). Same rule as the vendor
-    // field: found by exact name, and never guessed if missing or ambiguous.
-    const orderedField = findFieldByName(
-      issue.names,
-      CONFIG.ORDERED_SKU_FIELD_NAME,
-    );
-    const shippedField = findFieldByName(
-      issue.names,
-      CONFIG.SHIPPED_SKU_FIELD_NAME,
-    );
-    const productField = findFieldByName(
-      issue.names,
-      CONFIG.PRODUCT_NAME_FIELD_NAME,
-    );
+    // The order check reads the same data (field or stored), so it is always on.
+    const fieldId = PSEUDO.vendor;
     const orderFields = {
-      ordered: orderedField.id,
-      shipped: shippedField.id,
-      product: productField.id,
+      ordered: PSEUDO.ordered,
+      shipped: PSEUDO.shipped,
+      product: PSEUDO.product,
     };
-    // The gate needs BOTH SKU fields. Without them it stays off.
-    const orderConfigured = Boolean(orderFields.ordered && orderFields.shipped);
+    const orderConfigured = true;
 
     // Step 4: fetch candidates, then count with the exact-match rules.
-    const { issues, truncated } = await searchIssues(
+    const fallbackJql = vendorField.id
+      ? buildVendorJql({
+          fieldId: vendorField.id,
+          schemaType,
+          vendor,
+          windowDays: CONFIG.WINDOW_DAYS,
+        })
+      : null;
+    const { issues: found, truncated } = await searchWithFallback(
       jql,
-      fieldId,
-      Object.values(orderFields).filter(Boolean),
+      fallbackJql,
+      null,
+      Object.values(fieldIds).filter(Boolean),
+      CONFIG.MAX_ISSUES_SCANNED,
     );
+    // Search indexing can lag a moment behind a change, so the ticket being
+    // viewed is always included.
+    const rawIssues = found.some((i) => i.key === issueKey)
+      ? found
+      : [...found, issue];
+    const issues = rawIssues.map((raw) => normalizeIssueData(raw, fieldIds));
     const summary = summarizePattern({
       issues,
       vendor,
@@ -319,34 +403,49 @@ async function fetchSiteUrl() {
 export async function loadOverview() {
   const catalog = await fetchFieldCatalog();
 
-  const vendorField = findFieldByName(catalog.names, CONFIG.VENDOR_FIELD_NAME);
+  const vendorField = findFieldByNames(
+    catalog.names,
+    CONFIG.VENDOR_FIELD_NAMES,
+  );
   if (vendorField.ambiguous) {
     return { state: "ambiguous_field", fieldName: CONFIG.VENDOR_FIELD_NAME };
   }
-  if (!vendorField.id) {
-    return { state: "not_configured", fieldName: CONFIG.VENDOR_FIELD_NAME };
-  }
-  const fieldId = vendorField.id;
-
-  const jql = buildVendorPresenceJql({
-    fieldId,
-    windowDays: CONFIG.WINDOW_DAYS,
-  });
-  if (!jql)
-    return { state: "unsupported_field", fieldName: CONFIG.VENDOR_FIELD_NAME };
-
-  const orderFields = {
+  const fieldIds = {
+    vendor: vendorField.id,
     ordered: findFieldByName(catalog.names, CONFIG.ORDERED_SKU_FIELD_NAME).id,
     shipped: findFieldByName(catalog.names, CONFIG.SHIPPED_SKU_FIELD_NAME).id,
     product: findFieldByName(catalog.names, CONFIG.PRODUCT_NAME_FIELD_NAME).id,
   };
 
-  const { issues, truncated } = await searchIssues(
+  // Tickets linked to ANY dealer, from the custom field (if the site has one)
+  // or from the dealer data stored on the ticket.
+  const jql = buildAnyDealerJql({
+    fieldId: vendorField.id,
+    windowDays: CONFIG.WINDOW_DAYS,
+  });
+  const fallbackJql = vendorField.id
+    ? buildVendorPresenceJql({
+        fieldId: vendorField.id,
+        windowDays: CONFIG.WINDOW_DAYS,
+      })
+    : null;
+  const { issues: rawIssues, truncated } = await searchWithFallback(
     jql,
-    fieldId,
-    Object.values(orderFields).filter(Boolean),
+    fallbackJql,
+    null,
+    Object.values(fieldIds).filter(Boolean),
     CONFIG.OVERVIEW_MAX_ISSUES,
   );
+  const issues = rawIssues.map((raw) => normalizeIssueData(raw, fieldIds));
+  const fieldId = PSEUDO.vendor;
+  const orderFields = {
+    ordered: PSEUDO.ordered,
+    shipped: PSEUDO.shipped,
+    product: PSEUDO.product,
+  };
+  const sampleCount = issues.filter((i) =>
+    (i.fields.labels || []).includes(SAMPLE_LABEL),
+  ).length;
 
   // One group per dealer, each run through the same deterministic rules as the
   // single-ticket panel.
@@ -402,6 +501,7 @@ export async function loadOverview() {
     minDistinctCustomers: CONFIG.MIN_DISTINCT_CUSTOMERS,
     classification,
     scanLimitReached: truncated,
+    sampleCount,
     siteUrl: await fetchSiteUrl(),
   };
 }
@@ -412,6 +512,222 @@ resolver.define("getOverview", async () => {
   } catch (err) {
     console.error("getOverview failed:", err);
     return { state: "error", message: "Could not build the dealer overview." };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// One-click sample data. Creates a realistic set of tickets in a project the
+// person chooses and stores the dealer link on each ticket, so Afluente can be
+// explored without configuring anything in Jira. Everything runs as the person
+// who clicked, so it only ever happens where they have permission.
+// ---------------------------------------------------------------------------
+
+const JSON_HEADERS = {
+  Accept: "application/json",
+  "Content-Type": "application/json",
+};
+
+// Links one ticket to one EXISTING dealer. Nothing is typed or guessed: the
+// dealer must already exist, and the ticket's reporter is recorded as its
+// customer so each person counts once.
+resolver.define("linkTicket", async (req) => {
+  const issueKey = req.payload?.issueKey;
+  if (typeof issueKey !== "string" || !/^[A-Z][A-Z0-9_]+-\d+$/.test(issueKey)) {
+    return { state: "error", message: "Open a ticket first." };
+  }
+  try {
+    const dealers = await listDealerNames();
+    const vendor = chooseDealer(req.payload?.vendor, dealers);
+    if (!vendor) {
+      return { state: "error", message: "Choose one of the existing dealers." };
+    }
+    const issueRes = await api
+      .asUser()
+      .requestJira(route`/rest/api/3/issue/${issueKey}?fields=reporter`, {
+        headers: { Accept: "application/json" },
+      });
+    if (!issueRes.ok) {
+      return {
+        state: "error",
+        message: `Could not read ${issueKey} (HTTP ${issueRes.status}).`,
+      };
+    }
+    const issue = await issueRes.json();
+    const customer = issue.fields?.reporter?.displayName || null;
+
+    const saveRes = await api
+      .asUser()
+      .requestJira(
+        route`/rest/api/3/issue/${issueKey}/properties/${PROPERTY_KEY}`,
+        {
+          method: "PUT",
+          headers: JSON_HEADERS,
+          body: JSON.stringify(buildDealerProperty({ vendor, customer })),
+        },
+      );
+    if (!saveRes.ok) {
+      return {
+        state: "error",
+        message: `Could not link ${issueKey} (HTTP ${saveRes.status}). You may not have permission to edit it.`,
+      };
+    }
+    return { state: "ok", vendor };
+  } catch (err) {
+    console.error("linkTicket failed:", err);
+    return { state: "error", message: "Could not link this ticket." };
+  }
+});
+
+resolver.define("listProjects", async () => {
+  try {
+    const res = await api
+      .asUser()
+      .requestJira(
+        route`/rest/api/3/project/search?orderBy=name&maxResults=20`,
+        {
+          headers: { Accept: "application/json" },
+        },
+      );
+    if (!res.ok) {
+      return {
+        state: "error",
+        message: `Could not list projects (HTTP ${res.status}).`,
+      };
+    }
+    const data = await res.json();
+    const projects = (data.values || [])
+      .filter((project) => !project.archived)
+      .map((project) => ({ key: project.key, name: project.name }));
+    return { state: "ok", projects };
+  } catch (err) {
+    console.error("listProjects failed:", err);
+    return { state: "error", message: "Could not list projects." };
+  }
+});
+
+async function createSampleTicket(ticket, projectKey, issueTypeId) {
+  const createRes = await api.asUser().requestJira(route`/rest/api/3/issue`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      fields: sampleIssueFields(ticket, projectKey, issueTypeId),
+    }),
+  });
+  if (!createRes.ok) {
+    const text = await createRes.text().catch(() => "");
+    return { ok: false, reason: summarizeJiraError(text, createRes.status) };
+  }
+  const { key } = await createRes.json();
+
+  const propertyRes = await api
+    .asUser()
+    .requestJira(route`/rest/api/3/issue/${key}/properties/${PROPERTY_KEY}`, {
+      method: "PUT",
+      headers: JSON_HEADERS,
+      body: JSON.stringify(sampleProperty(ticket)),
+    });
+  if (!propertyRes.ok) {
+    return {
+      ok: false,
+      reason: `Created ${key} but could not store its dealer data (HTTP ${propertyRes.status}).`,
+    };
+  }
+  return { ok: true, key };
+}
+
+resolver.define("loadSampleData", async (req) => {
+  const projectKey = req.payload?.projectKey;
+  if (!isValidProjectKey(projectKey)) {
+    return { state: "error", message: "Choose a project first." };
+  }
+
+  try {
+    const projectRes = await api
+      .asUser()
+      .requestJira(route`/rest/api/3/project/${projectKey}`, {
+        headers: { Accept: "application/json" },
+      });
+    if (!projectRes.ok) {
+      return {
+        state: "error",
+        message: `Could not open project ${projectKey} (HTTP ${projectRes.status}).`,
+      };
+    }
+    const project = await projectRes.json();
+    const issueType = pickIssueType(project.issueTypes);
+    if (!issueType) {
+      return {
+        state: "error",
+        message:
+          "That project has no ordinary work type to create the sample tickets with. Try another project.",
+      };
+    }
+
+    const created = [];
+    const failed = [];
+    for (const group of chunk(SAMPLE_TICKETS, 4)) {
+      const results = await Promise.all(
+        group.map((ticket) =>
+          createSampleTicket(ticket, projectKey, issueType.id),
+        ),
+      );
+      for (const result of results) {
+        if (result.ok) created.push(result.key);
+        else failed.push(result.reason);
+      }
+      // If the very first batch fails entirely, stop rather than repeat the error.
+      if (created.length === 0) break;
+    }
+
+    if (created.length === 0) {
+      return {
+        state: "error",
+        message:
+          `No sample tickets could be created in ${projectKey}. ${[...new Set(failed)].slice(0, 2).join(" ")}`.trim(),
+      };
+    }
+    return {
+      state: "ok",
+      projectKey,
+      created: created.length,
+      failed: [...new Set(failed)].slice(0, 3),
+    };
+  } catch (err) {
+    console.error("loadSampleData failed:", err);
+    return { state: "error", message: "Could not load the sample data." };
+  }
+});
+
+resolver.define("removeSampleData", async () => {
+  try {
+    const { issues } = await searchIssues(
+      `labels = "${SAMPLE_LABEL}" ORDER BY created DESC`,
+      null,
+      [],
+      100,
+    );
+    let removed = 0;
+    let failed = 0;
+    for (const group of chunk(issues, 5)) {
+      const results = await Promise.all(
+        group.map(async (issue) => {
+          const res = await api
+            .asUser()
+            .requestJira(route`/rest/api/3/issue/${issue.key}`, {
+              method: "DELETE",
+            });
+          return res.ok;
+        }),
+      );
+      for (const ok of results) {
+        if (ok) removed += 1;
+        else failed += 1;
+      }
+    }
+    return { state: "ok", removed, failed };
+  } catch (err) {
+    console.error("removeSampleData failed:", err);
+    return { state: "error", message: "Could not remove the sample data." };
   }
 });
 

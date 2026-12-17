@@ -44,11 +44,13 @@ function buildAnalyze() {
 // The action the Rovo agent calls. The question arrives in the person's own
 // words; it is never reduced to keywords.
 export async function askDealerData(payload) {
-  return answerQuestion({
+  const result = await answerQuestion({
     question: payload?.question,
     loadOverview,
     buildSnapshot: (overview) => buildSnapshot(overview, CONFIG),
     plainSummary: (overview) => plainSummary(overview, CONFIG),
     analyze: buildAnalyze(),
   });
+  // Only what the agent needs to answer. Internal workings stay internal.
+  return { answer: result.answer, tickets: result.tickets };
 }

@@ -10,6 +10,9 @@ export const CONFIG = {
   // (or is ambiguous), the app shows an honest "unavailable" message instead
   // of guessing. This is a deliberate design rule, never an AI fallback.
   VENDOR_FIELD_NAME: "Vendor",
+  // A team may already call this field something else. Any ONE of these names
+  // is accepted (two different fields matching is treated as ambiguous).
+  VENDOR_FIELD_NAMES: ["Vendor", "Dealer", "Supplier"],
 
   // Order check (the case 3 safeguard). All three are plain text fields on the
   // ticket, filled by an order integration, automation or an agent.

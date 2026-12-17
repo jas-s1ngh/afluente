@@ -10,6 +10,7 @@ export const CLASSIFICATION_CATEGORIES = Object.freeze([
   "defective",
   "wrong_item",
   "late",
+  "missing_items",
   "customer_error",
   "other",
 ]);
@@ -35,6 +36,12 @@ const RULES = Object.freeze([
     label: "Late delivery",
     matches: (category) => category === "late",
   }),
+  Object.freeze({
+    id: "missing_items",
+    caseNumber: 5,
+    label: "Missing items",
+    matches: (category) => category === "missing_items",
+  }),
 ]);
 
 const VALID_CATEGORIES = new Set(CLASSIFICATION_CATEGORIES);
@@ -46,9 +53,11 @@ export function matchRules(category) {
     return [];
   }
 
-  return RULES.filter((rule) => rule.matches(category)).map(({ matches, ...rule }) => ({
-    ...rule,
-  }));
+  return RULES.filter((rule) => rule.matches(category)).map(
+    ({ matches, ...rule }) => ({
+      ...rule,
+    }),
+  );
 }
 
 // Expose rule metadata for documentation and tests without exposing mutable

@@ -34,6 +34,18 @@ function formatDate(iso) {
 function UnavailableMessage({ result }) {
   const field = result.fieldName || "Vendor";
 
+  if (result.state === "unlinked") {
+    return (
+      <SectionMessage title="Not linked to a dealer" appearance="information">
+        <Text>
+          Afluente needs to know which dealer this ticket is about, and it never
+          guesses one from the ticket text. Pick one below, or open Apps, then
+          Afluente, to load sample data and explore.
+        </Text>
+      </SectionMessage>
+    );
+  }
+
   if (result.state === "not_configured") {
     return (
       <SectionMessage
@@ -89,6 +101,55 @@ function UnavailableMessage({ result }) {
         pattern.
       </Text>
     </SectionMessage>
+  );
+}
+
+// One-click linking of an unlinked ticket to an EXISTING dealer. Nothing is
+// typed, so nothing can be misspelt or guessed.
+function LinkTicket({ dealers, onLinked }) {
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+  if (!dealers || dealers.length === 0) return null;
+
+  const link = async (vendor) => {
+    setBusy(vendor);
+    setError(null);
+    try {
+      const ctx = await view.getContext();
+      const res = await invoke("linkTicket", {
+        issueKey: ctx.extension.issue.key,
+        vendor,
+      });
+      if (res.state === "ok") onLinked();
+      else setError(res.message);
+    } catch (err) {
+      console.error("linkTicket failed:", err);
+      setError("Could not link this ticket.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Stack space="space.100">
+      <Text weight="bold">Link this ticket to a dealer</Text>
+      <Inline space="space.100" shouldWrap>
+        {dealers.map((name) => (
+          <Button
+            key={name}
+            isDisabled={busy !== null}
+            onClick={() => link(name)}
+          >
+            {busy === name ? "Linking..." : name}
+          </Button>
+        ))}
+      </Inline>
+      {error && (
+        <Text size="small" color="color.text.subtle">
+          {error}
+        </Text>
+      )}
+    </Stack>
   );
 }
 
@@ -444,11 +505,16 @@ const App = () => {
       {!loading &&
         result &&
         [
+          "unlinked",
           "not_configured",
           "ambiguous_field",
           "unsupported_field",
           "no_value",
         ].includes(result.state) && <UnavailableMessage result={result} />}
+
+      {!loading && result?.state === "unlinked" && (
+        <LinkTicket dealers={result.dealers} onLinked={refresh} />
+      )}
     </Stack>
   );
 };

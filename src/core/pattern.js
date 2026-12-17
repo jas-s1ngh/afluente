@@ -1,4 +1,5 @@
 import { ticketText } from "./categories.js";
+import { normalizeFieldValue, PSEUDO, PROPERTY_ALIAS } from "./ticket-data.js";
 
 // Afluente core logic (Layer 1). Everything here is a PURE function: no Forge
 // calls, no network. That keeps it deterministic and easy to unit test.
@@ -30,33 +31,23 @@ export function findFieldByName(names, wantedName) {
   return { id: matches[0], ambiguous: false };
 }
 
-// Turns a raw Jira custom field value into a plain trimmed string, or null.
-// Handles text fields ("Acme"), select fields ({ value: "Acme" }), user-like
-// objects, and single-item arrays. Multi-value fields return null because a
-// ticket linked to several vendors cannot be attributed to one of them.
-export function normalizeFieldValue(raw) {
-  if (raw === null || raw === undefined) return null;
-
-  if (Array.isArray(raw)) {
-    if (raw.length !== 1) return null;
-    return normalizeFieldValue(raw[0]);
+// Like findFieldByName, but a team may call the field by any of several names
+// (for example Vendor, Dealer or Supplier). Exactly one matching field is used;
+// two different fields matching is ambiguous, and we never pick one.
+export function findFieldByNames(names, wantedNames) {
+  const found = new Set();
+  for (const wanted of wantedNames || []) {
+    const result = findFieldByName(names, wanted);
+    if (result.ambiguous) return { id: null, ambiguous: true };
+    if (result.id) found.add(result.id);
   }
-
-  if (typeof raw === "string" || typeof raw === "number") {
-    const text = String(raw).trim();
-    return text ? text : null;
-  }
-
-  if (typeof raw === "object") {
-    const candidate = raw.value ?? raw.name ?? raw.displayName;
-    if (typeof candidate === "string") {
-      const text = candidate.trim();
-      return text ? text : null;
-    }
-  }
-
-  return null;
+  if (found.size === 0) return { id: null, ambiguous: false };
+  if (found.size > 1) return { id: null, ambiguous: true };
+  return { id: [...found][0], ambiguous: false };
 }
+
+// normalizeFieldValue lives in ticket-data.js; re-exported so existing imports keep working.
+export { normalizeFieldValue };
 
 // Wraps text as a JQL string literal: "..." with backslashes and quotes escaped.
 function jqlQuote(text) {
@@ -71,23 +62,44 @@ function jqlQuote(text) {
 //
 // NOTE: "~" is a fuzzy text match, so callers MUST re-check results for an
 // exact match (summarizePattern does this). The JQL only narrows the search.
-export function buildVendorJql({ fieldId, schemaType, vendor, windowDays }) {
+function vendorFieldClause({ fieldId, schemaType, vendor }) {
   const numericId = String(fieldId || "").replace("customfield_", "");
   if (!/^\d+$/.test(numericId)) return null;
+  if (schemaType === "option") return `cf[${numericId}] = ${jqlQuote(vendor)}`;
+  // Search for the whole name as a phrase.
+  if (schemaType === "string")
+    return `cf[${numericId}] ~ ${jqlQuote('"' + vendor + '"')}`;
+  return null;
+}
 
-  const days = Math.max(1, Math.floor(Number(windowDays) || 30));
+function windowDaysOf(windowDays) {
+  return Math.max(1, Math.floor(Number(windowDays) || 30));
+}
 
-  let clause;
-  if (schemaType === "option") {
-    clause = `cf[${numericId}] = ${jqlQuote(vendor)}`;
-  } else if (schemaType === "string") {
-    // Search for the whole name as a phrase.
-    clause = `cf[${numericId}] ~ ${jqlQuote('"' + vendor + '"')}`;
-  } else {
-    return null;
-  }
+export function buildVendorJql({ fieldId, schemaType, vendor, windowDays }) {
+  const clause = vendorFieldClause({ fieldId, schemaType, vendor });
+  if (!clause) return null;
+  return `${clause} AND created >= -${windowDaysOf(windowDays)}d ORDER BY created DESC`;
+}
 
-  return `${clause} AND created >= -${days}d ORDER BY created DESC`;
+// Every ticket in the window linked to ONE dealer, from either source: the
+// custom field (when the site has one) or the stored dealer data. Fuzzy hits
+// are re-checked for an exact match afterwards.
+export function buildDealerJql({ fieldId, schemaType, vendor, windowDays }) {
+  const clauses = [];
+  const fieldClause = vendorFieldClause({ fieldId, schemaType, vendor });
+  if (fieldClause) clauses.push(fieldClause);
+  clauses.push(`${PROPERTY_ALIAS} = ${jqlQuote(vendor)}`);
+  return `(${clauses.join(" OR ")}) AND created >= -${windowDaysOf(windowDays)}d ORDER BY created DESC`;
+}
+
+// Every ticket in the window linked to ANY dealer, from either source.
+export function buildAnyDealerJql({ fieldId, windowDays }) {
+  const clauses = [];
+  const numericId = String(fieldId || "").replace("customfield_", "");
+  if (/^\d+$/.test(numericId)) clauses.push(`cf[${numericId}] is not EMPTY`);
+  clauses.push(`${PROPERTY_ALIAS} is not EMPTY`);
+  return `(${clauses.join(" OR ")}) AND created >= -${windowDaysOf(windowDays)}d ORDER BY created DESC`;
 }
 
 // The Jira fields the search must return. Kept here (not inline in the
@@ -101,6 +113,7 @@ export function searchFields(vendorFieldId, extraFieldIds = []) {
     "resolution",
     "reporter",
     "created",
+    "labels",
     vendorFieldId,
     ...extraFieldIds,
   ];
@@ -176,7 +189,9 @@ export function collectCandidates({
     }
 
     // Rule 3: unknown customers are shown but never counted as customers.
-    const accountId = fields.reporter?.accountId || null;
+    // A customer named in the stored dealer data wins; otherwise the reporter.
+    const storedCustomer = fields[PSEUDO.customer] || null;
+    const accountId = storedCustomer?.id || fields.reporter?.accountId || null;
     if (!accountId) unattributedCount += 1;
 
     candidates.push({
@@ -185,7 +200,10 @@ export function collectCandidates({
       summary: fields.summary || "",
       status: fields.status?.name || "",
       created: fields.created || null,
-      customerName: fields.reporter?.displayName || "Unknown customer",
+      customerName:
+        storedCustomer?.name ||
+        fields.reporter?.displayName ||
+        "Unknown customer",
       isCurrent: issue.key === currentKey,
       text: ticketText(fields),
       // Order-check data, when those fields exist on the ticket.
