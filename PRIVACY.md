@@ -28,4 +28,4 @@ Uninstalling the app stops all processing. The overview page can remove the samp
 
 ## Contact
 
-Questions about this policy: **<add your support email here>**
+Questions about this policy: **jaskiratsinghmaybach@gmail.com**
